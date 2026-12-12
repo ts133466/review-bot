@@ -1,9 +1,7 @@
-import type Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
+import type { AiProvider, Effort } from "../../ai/index.js";
 import type { MergeRequest } from "../../gitlab/client.js";
 import type { ParsedFileDiff } from "../review/diff.js";
-import { ReviewRefusedError } from "../review/llm.js";
 import { CATEGORIES, type Category } from "./store.js";
 
 export const EntrySchema = z.object({
@@ -37,7 +35,7 @@ const LABEL_CATEGORIES: [RegExp, Category][] = [
   [/refactor|chore|tech.?debt|ci|internal|test/i, "internal"],
 ];
 
-/** Category from MR labels or a conventional-commit title ("fix: ..."), when Claude isn't used. */
+/** Category from MR labels or a conventional-commit title ("fix: ..."), when the AI isn't used. */
 export function categoryFromMr(labels: string[], title: string): Category {
   for (const l of labels) for (const [re, cat] of LABEL_CATEGORIES) if (re.test(l)) return cat;
   const prefix = title.match(/^(\w+)(?:\(.+?\))?!?:/)?.[1]?.toLowerCase();
@@ -60,26 +58,18 @@ export function parseManualEntry(text: string): { category: Category | null; ent
   return m ? { category: m[1]!.toLowerCase() as Category, entry: m[2]!.trim() } : { category: null, entry: text.trim() };
 }
 
-export async function writeEntryWithClaude(
-  client: Anthropic,
+export async function writeEntryWithAi(
+  ai: AiProvider,
   mr: MergeRequest,
   diffs: ParsedFileDiff[],
   audience: string,
-  opts: { model: string; effort: "low" | "medium" | "high" | "xhigh" | "max" },
+  effort: Effort,
 ): Promise<Entry> {
   const files = diffs.map((f) => `<file path="${f.newPath}" status="${f.status}">\n${f.annotated}\n</file>`).join("\n");
   const team = audience.trim() ? `<audience>\n${audience.trim()}\n</audience>\n\n` : "";
-  const stream = client.beta.messages.stream({
-    model: opts.model,
-    max_tokens: 16000,
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    output_config: { effort: opts.effort, format: betaZodOutputFormat(EntrySchema) },
+  const res = await ai.generate({
     system: SYSTEM_PROMPT,
-    messages: [
-      {
-        role: "user",
-        content: `${team}<merge_request>
+    prompt: `${team}<merge_request>
 <title>${mr.title}</title>
 <labels>${(mr.labels ?? []).join(", ") || "(none)"}</labels>
 <description>
@@ -89,11 +79,10 @@ ${files || "(diff not available)"}
 </merge_request>
 
 Write the release-note entry for this merge request.`,
-      },
-    ],
+    schema: EntrySchema,
+    schemaName: "release_note_entry",
+    effort,
+    maxOutputTokens: 16000,
   });
-  const message = await stream.finalMessage();
-  if (message.stop_reason === "refusal") throw new ReviewRefusedError("Claude declined to write the entry");
-  if (!message.parsed_output) throw new Error(`No release-note entry returned (stop reason: ${message.stop_reason})`);
-  return message.parsed_output;
+  return res.data;
 }

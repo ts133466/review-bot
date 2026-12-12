@@ -1,0 +1,122 @@
+/**
+ * Builds the AI provider each task uses, from settings.
+ *
+ *   AI_PROVIDER / AI_MODEL           default for every task
+ *   REVIEW_PROVIDER / REVIEW_MODEL   override for code review
+ *   E2E_PROVIDER / E2E_MODEL         override for e2e failure analysis
+ *   CHANGELOG_PROVIDER / CHANGELOG_MODEL   override for release-note entries
+ *
+ * AI_API_KEY, AI_BASE_URL, AI_STRUCTURED_OUTPUT and AI_REASONING_EFFORT apply to AI_PROVIDER.
+ * Any provider can also take its key from its usual variable (OPENAI_API_KEY, XAI_API_KEY, ...).
+ */
+import { AnthropicProvider } from "./anthropic.js";
+import { OpenAiCompatibleProvider, type StructuredMode } from "./openaiCompatible.js";
+import { PRESETS, type ProviderName, type ProviderPreset } from "./presets.js";
+import { AiError, type AiProvider } from "./types.js";
+
+export * from "./types.js";
+export { PRESETS, PROVIDER_NAMES, type ProviderName } from "./presets.js";
+
+export const TASKS = ["review", "e2e", "changelog"] as const;
+export type AiTask = (typeof TASKS)[number];
+export type AiClients = Record<AiTask, AiProvider>;
+
+/** Everything needed to build one provider. */
+export interface ProviderSpec {
+  provider: ProviderName;
+  model: string;
+  apiKey?: string;
+  baseURL?: string;
+  structuredOutput?: StructuredMode;
+  reasoningEffort?: boolean;
+  maxRetries?: number;
+}
+
+export interface AiSettings {
+  AI_PROVIDER: ProviderName;
+  AI_MODEL?: string;
+  AI_API_KEY?: string;
+  AI_BASE_URL?: string;
+  AI_STRUCTURED_OUTPUT?: StructuredMode;
+  AI_REASONING_EFFORT?: "on" | "off";
+  REVIEW_PROVIDER?: ProviderName;
+  REVIEW_MODEL?: string;
+  E2E_PROVIDER?: ProviderName;
+  E2E_MODEL?: string;
+  CHANGELOG_PROVIDER?: ProviderName;
+  CHANGELOG_MODEL?: string;
+}
+
+const TASK_KEYS = {
+  review: ["REVIEW_PROVIDER", "REVIEW_MODEL"],
+  e2e: ["E2E_PROVIDER", "E2E_MODEL"],
+  changelog: ["CHANGELOG_PROVIDER", "CHANGELOG_MODEL"],
+} as const;
+
+/** Works out provider, model and credentials for each task. Throws a readable error for anything missing. */
+export function resolveSpecs(s: AiSettings, env: NodeJS.ProcessEnv): Record<AiTask, ProviderSpec> {
+  const out = {} as Record<AiTask, ProviderSpec>;
+  for (const task of TASKS) {
+    const [providerKey, modelKey] = TASK_KEYS[task];
+    const provider = s[providerKey] ?? s.AI_PROVIDER;
+    const preset: ProviderPreset = PRESETS[provider];
+    const isDefault = provider === s.AI_PROVIDER;
+    // AI_MODEL only applies to tasks that use AI_PROVIDER: a Claude model name means nothing to Grok.
+    const model = s[modelKey] ?? (isDefault ? s.AI_MODEL : undefined) ?? preset.defaultModel;
+    if (!model) {
+      const key = s[providerKey] ? modelKey : "AI_MODEL";
+      throw new AiError(`Set ${key} to a ${preset.label} model, e.g. ${key}=${preset.exampleModel}`, "config", false);
+    }
+    const apiKey = (isDefault ? s.AI_API_KEY : undefined) ?? preset.apiKeyEnv.map((k) => env[k]).find(Boolean);
+    if (preset.apiKeyRequired && !apiKey) {
+      throw new AiError(`Set ${preset.apiKeyEnv[0]} (or AI_API_KEY) for ${preset.label}`, "config", false);
+    }
+    const baseURL = (isDefault ? s.AI_BASE_URL : undefined) ?? ("baseURL" in preset ? preset.baseURL : undefined);
+    if (provider === "openai-compatible" && !baseURL) {
+      throw new AiError("Set AI_BASE_URL to the API's address, e.g. http://my-llm-server:8000/v1", "config", false);
+    }
+    out[task] = {
+      provider,
+      model,
+      apiKey,
+      baseURL,
+      structuredOutput: (isDefault ? s.AI_STRUCTURED_OUTPUT : undefined) ?? ("structuredOutput" in preset ? preset.structuredOutput : undefined),
+      reasoningEffort:
+        isDefault && s.AI_REASONING_EFFORT ? s.AI_REASONING_EFFORT === "on" : "reasoningEffort" in preset ? preset.reasoningEffort : undefined,
+    };
+  }
+  return out;
+}
+
+export function createProvider(spec: ProviderSpec, onWarning?: (message: string) => void): AiProvider {
+  const preset: ProviderPreset = PRESETS[spec.provider];
+  switch (preset.adapter) {
+    case "anthropic":
+      return new AnthropicProvider({ model: spec.model, apiKey: spec.apiKey, baseURL: spec.baseURL, maxRetries: spec.maxRetries });
+    case "openai-compatible":
+      return new OpenAiCompatibleProvider({
+        provider: spec.provider,
+        model: spec.model,
+        // Local servers (Ollama, vLLM) usually need no key, but the SDK wants a value.
+        apiKey: spec.apiKey ?? "not-needed",
+        baseURL: spec.baseURL,
+        structuredOutput: spec.structuredOutput ?? "json_schema",
+        reasoningEffort: spec.reasoningEffort ?? false,
+        maxRetries: spec.maxRetries,
+        onWarning,
+      });
+  }
+}
+
+/** One provider per task; tasks with identical settings share an instance. */
+export function createAiClients(s: AiSettings, env: NodeJS.ProcessEnv, onWarning?: (message: string) => void): AiClients {
+  const specs = resolveSpecs(s, env);
+  const shared = new Map<string, AiProvider>();
+  const out = {} as AiClients;
+  for (const task of TASKS) {
+    const key = JSON.stringify(specs[task]);
+    if (!shared.has(key)) shared.set(key, createProvider(specs[task], onWarning));
+    out[task] = shared.get(key)!;
+  }
+  return out;
+}

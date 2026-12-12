@@ -2,12 +2,12 @@
  * Runs the whole flow with no network: webhook -> queue -> worker -> Claude -> GitLab comments.
  * GitLab and the Claude API are replaced by small local HTTP servers.
  */
-import Anthropic from "@anthropic-ai/sdk";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { aiFor } from "./helpers.js";
 import { openDb } from "../src/db.js";
 import { GitLabClient } from "../src/gitlab/client.js";
 import { Queue } from "../src/queue.js";
@@ -100,8 +100,8 @@ it("reviews an MR end to end from a webhook", async () => {
   const gitlab = new GitLabClient(config.GITLAB_URL, config.GITLAB_TOKEN);
   const me = await gitlab.currentUser();
   const app = buildServer({ db, queue, webhookSecret: SECRET, botUsername: me.username, reviewDrafts: false, logLevel: "silent" });
-  const anthropic = new Anthropic({ apiKey: "test", baseURL: claudeUrl, maxRetries: 0 });
-  const worker = new Worker(queue, { config, db, gitlab, anthropic, botUsername: me.username, log: app.log }, 50);
+  const ai = aiFor({ provider: "anthropic", model: "claude-opus-5-5", apiKey: "test", baseURL: claudeUrl });
+  const worker = new Worker(queue, { config, db, gitlab, ai, botUsername: me.username, log: app.log }, 50);
 
   const hook = { object_kind: "merge_request", user: { username: "alice" }, project: { id: 7 }, object_attributes: { iid: 3, action: "open", last_commit: { id: SHA } } };
   const send = (token: string, uuid: string) =>
@@ -149,4 +149,54 @@ it("reviews an MR end to end from a webhook", async () => {
   expect(posted.notes).toHaveLength(1);
   expect(posted.updates[0].body).toContain("already raised earlier");
   expect(posted.updates[0].body).toContain("No test for discount");
+});
+
+/** Answers like an OpenAI-compatible Chat Completions API (OpenAI, Grok, Gemini, Ollama...). */
+const openAiRequests: any[] = [];
+const fakeOpenAi = createServer(async (req, res) => {
+  openAiRequests.push({ url: req.url, headers: req.headers, body: await body(req) });
+  json(res, {
+    id: "chatcmpl-1", object: "chat.completion", created: 0, model: "grok-test",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(review), refusal: null } }],
+    usage: { prompt_tokens: 1100, completion_tokens: 250, total_tokens: 1350 },
+  });
+});
+
+it("posts the same review through another provider (xAI Grok preset)", async () => {
+  const url = await listen(fakeOpenAi);
+  posted.discussions.length = 0;
+  posted.notes.length = 0;
+  posted.updates.length = 0;
+  try {
+    const config = loadConfig({ GITLAB_URL: gitlabUrl, GITLAB_TOKEN: "glpat-test", GITLAB_WEBHOOK_SECRET: SECRET, LOG_LEVEL: "silent" });
+    const db = openDb(":memory:");
+    const queue = new Queue(db);
+    const gitlab = new GitLabClient(config.GITLAB_URL, config.GITLAB_TOKEN);
+    const app = buildServer({ db, queue, webhookSecret: SECRET, botUsername: "review-bot", reviewDrafts: false, logLevel: "silent" });
+    const ai = aiFor({ provider: "xai", model: "grok-test", apiKey: "xai-test", baseURL: url, structuredOutput: "json_schema", reasoningEffort: false });
+    const worker = new Worker(queue, { config, db, gitlab, ai, botUsername: "review-bot", log: app.log }, 50);
+
+    queue.enqueue({ kind: "review", projectId: 7, mrIid: 3, headSha: SHA });
+    worker.start(1);
+    for (let i = 0; i < 50 && posted.notes.length === 0; i++) await sleep(50);
+    await worker.stop();
+
+    const req = openAiRequests[0];
+    expect(req.url).toBe("/chat/completions");
+    expect(req.headers.authorization).toBe("Bearer xai-test");
+    expect(req.body.model).toBe("grok-test");
+    expect(req.body.response_format.type).toBe("json_schema");
+    expect(req.body.response_format.json_schema).toMatchObject({ name: "code_review", strict: true });
+    expect(req.body.reasoning_effort).toBeUndefined();
+    expect(req.body.messages[0].role).toBe("system");
+    expect(req.body.messages[1].content).toContain("     3 +   return t - discount;");
+
+    // Same comments as with Claude, and the summary names the model that answered.
+    expect(posted.discussions).toHaveLength(1);
+    expect(posted.discussions[0].position).toMatchObject({ new_path: "src/price.ts", new_line: 3 });
+    expect(posted.notes[0].body).toContain("No test for discount");
+    expect(posted.notes[0].body).toContain("Model: grok-test");
+  } finally {
+    fakeOpenAi.close();
+  }
 });

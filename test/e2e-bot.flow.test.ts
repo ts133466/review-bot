@@ -2,12 +2,12 @@
  * The e2e bot end to end, with fake GitLab and Claude servers:
  * default-branch history -> failed MR pipeline report with analysis -> "@bot retest" -> passing rerun.
  */
-import Anthropic from "@anthropic-ai/sdk";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { aiFor } from "./helpers.js";
 import { openDb } from "../src/db.js";
 import { GitLabClient } from "../src/gitlab/client.js";
 import { Queue } from "../src/queue.js";
@@ -128,8 +128,8 @@ it("reports e2e failures with analysis, reruns on request, and marks the rerun a
   const queue = new Queue(db);
   const gitlab = new GitLabClient(config.GITLAB_URL, config.GITLAB_TOKEN);
   const app = buildServer({ db, queue, webhookSecret: SECRET, botUsername: "review-bot", reviewDrafts: false, logLevel: "silent" });
-  const anthropic = new Anthropic({ apiKey: "test", baseURL: claudeUrl, maxRetries: 0 });
-  const worker = new Worker(queue, { config, db, gitlab, anthropic, botUsername: "review-bot", log: app.log }, 50);
+  const ai = aiFor({ provider: "anthropic", model: "claude-opus-5-5", apiKey: "test", baseURL: claudeUrl });
+  const worker = new Worker(queue, { config, db, gitlab, ai, botUsername: "review-bot", log: app.log }, 50);
 
   let n = 0;
   const pipelineHook = (id: number) =>

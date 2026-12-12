@@ -1,6 +1,5 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
+import type { AiProvider, Effort } from "../../ai/index.js";
 import type { MergeRequest } from "../../gitlab/client.js";
 import type { ParsedFileDiff } from "./diff.js";
 
@@ -28,8 +27,6 @@ export const ReviewSchema = z.object({
 
 export type Review = z.infer<typeof ReviewSchema>;
 export type Finding = Review["findings"][number];
-
-export class ReviewRefusedError extends Error {}
 
 const SYSTEM_PROMPT = `You are a senior engineer reviewing a GitLab merge request for your team.
 
@@ -64,42 +61,20 @@ ${fileBlocks}
 Review this merge request.`;
 }
 
-export interface ReviewCallOptions {
-  model: string;
-  effort: "low" | "medium" | "high" | "xhigh" | "max";
-}
-
-export async function reviewWithClaude(
-  client: Anthropic,
+export async function reviewWithAi(
+  ai: AiProvider,
   mr: MergeRequest,
   files: ParsedFileDiff[],
   repoInstructions: string,
-  opts: ReviewCallOptions,
+  effort: Effort,
 ): Promise<{ review: Review; usage: { input: number; output: number }; model: string }> {
-  const stream = client.beta.messages.stream({
-    model: opts.model,
-    max_tokens: 64000,
-    // If the model declines for policy reasons, the API retries on a server-chosen fallback model.
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    output_config: { effort: opts.effort, format: betaZodOutputFormat(ReviewSchema) },
+  const res = await ai.generate({
     system: SYSTEM_PROMPT,
-    messages: [{ role: "user", content: buildUserPrompt(mr, files, repoInstructions) }],
+    prompt: buildUserPrompt(mr, files, repoInstructions),
+    schema: ReviewSchema,
+    schemaName: "code_review",
+    effort,
+    maxOutputTokens: 64000,
   });
-  const message = await stream.finalMessage();
-
-  if (message.stop_reason === "refusal") {
-    throw new ReviewRefusedError(`Claude declined to review (category: ${message.stop_details?.category ?? "unknown"})`);
-  }
-  if (message.stop_reason === "max_tokens") {
-    throw new Error("Review output hit max_tokens; the MR may be too large to review in one pass");
-  }
-  if (!message.parsed_output) {
-    throw new Error("Claude returned output that does not match the review schema");
-  }
-  return {
-    review: message.parsed_output,
-    usage: { input: message.usage.input_tokens, output: message.usage.output_tokens },
-    model: message.model,
-  };
+  return { review: res.data, usage: res.usage, model: res.model };
 }

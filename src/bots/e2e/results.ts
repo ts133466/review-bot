@@ -6,7 +6,7 @@ import picomatch from "picomatch";
 import type { CiJob, TestCase, TestReport } from "../../gitlab/client.js";
 
 export interface Failure {
-  /** Short id ("F1") that Claude uses to refer to this failure. */
+  /** Short id ("F1") that the AI uses to refer to this failure. */
   id: string;
   /** "test": a failed JUnit test case. "job": an e2e job failed with no failed test in the report (crash, setup error). */
   kind: "test" | "job";

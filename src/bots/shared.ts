@@ -1,5 +1,5 @@
-import type Anthropic from "@anthropic-ai/sdk";
 import type { FastifyBaseLogger } from "fastify";
+import type { AiClients } from "../ai/index.js";
 import type { Config } from "../config.js";
 import type { DB } from "../db.js";
 import type { GitLabClient, MergeRequest } from "../gitlab/client.js";
@@ -8,7 +8,8 @@ export interface BotDeps {
   config: Config;
   db: DB;
   gitlab: GitLabClient;
-  anthropic: Anthropic;
+  /** The AI provider for each task (review, e2e, changelog). */
+  ai: AiClients;
   botUsername: string;
   log: FastifyBaseLogger;
 }

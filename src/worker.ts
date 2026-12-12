@@ -1,9 +1,8 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runE2ePlay, runE2eReport, runE2eRun } from "./bots/e2e/index.js";
 import { runChangelogEdit, runPostMergeMr, runPostMergePipeline, runReleaseNotes } from "./bots/postmerge/index.js";
 import { runReview } from "./bots/review/index.js";
-import { ReviewRefusedError } from "./bots/review/llm.js";
+import { AiError } from "./ai/index.js";
 import { MARKERS, upsertBotNote, type BotDeps } from "./bots/shared.js";
 import { GitLabError } from "./gitlab/client.js";
 import type { Job, JobKind, Queue } from "./queue.js";
@@ -21,12 +20,8 @@ const HANDLERS: Record<JobKind, (job: Job, deps: BotDeps) => Promise<string | un
 };
 
 export function isRetryable(e: unknown): boolean {
-  if (e instanceof ReviewRefusedError) return false;
+  if (e instanceof AiError) return e.retryable; // every AI provider's errors arrive as AiError
   if (e instanceof GitLabError) return e.retryable;
-  if (e instanceof Anthropic.RateLimitError) return true;
-  if (e instanceof Anthropic.InternalServerError) return true;
-  if (e instanceof Anthropic.APIConnectionError) return true;
-  if (e instanceof Anthropic.APIError) return false; // bad request, auth, permission...
   if (e instanceof TypeError && /fetch failed/i.test(e.message)) return true; // network
   if (e instanceof DOMException && e.name === "TimeoutError") return true;
   return false;
