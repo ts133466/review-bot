@@ -67,6 +67,19 @@ export function resolveSpecs(s: AiSettings, env: NodeJS.ProcessEnv): Record<AiTa
       const key = s[providerKey] ? modelKey : "AI_MODEL";
       throw new AiError(`Set ${key} to a ${preset.label} model, e.g. ${key}=${preset.exampleModel}`, "config", false);
     }
+    // Catches a REVIEW_MODEL=claude-... left over from before providers were swappable. Only
+    // Anthropic serves bare "claude-" names (OpenRouter uses "anthropic/claude-..."); a custom
+    // OpenAI-compatible gateway might, so it's left alone.
+    if (provider !== "anthropic" && provider !== "openai-compatible" && /^claude-/i.test(model)) {
+      const key = s[modelKey] ? modelKey : "AI_MODEL";
+      throw new AiError(
+        `${key}=${model} is a Claude model, but the ${task} task uses ${preset.label}. ` +
+          `Remove ${key} or set it to a ${preset.label} model (e.g. ${preset.exampleModel})` +
+          (key === modelKey ? `, or set ${providerKey}=anthropic. ${modelKey} applies to the ${task} task only.` : "."),
+        "config",
+        false,
+      );
+    }
     const apiKey = (isDefault ? s.AI_API_KEY : undefined) ?? preset.apiKeyEnv.map((k) => env[k]).find(Boolean);
     if (preset.apiKeyRequired && !apiKey) {
       throw new AiError(`Set ${preset.apiKeyEnv[0]} (or AI_API_KEY) for ${preset.label}`, "config", false);

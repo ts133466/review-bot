@@ -29,19 +29,29 @@ function tighten(node: unknown): Json {
   return out;
 }
 
-/** Finds the JSON object in a model's reply, tolerating ```json fences and text around it. */
+/**
+ * Finds the JSON object in a model's reply, tolerating ```json fences and text around it.
+ * The reply itself is tried first: string fields often contain Markdown code blocks, and
+ * looking for fences first would cut a valid reply down to the code inside one of them.
+ */
 export function extractJson(text: string): unknown {
   const trimmed = text.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]!.trim() : trimmed;
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    const start = candidate.indexOf("{");
-    const end = candidate.lastIndexOf("}");
-    if (start >= 0 && end > start) return JSON.parse(candidate.slice(start, end + 1));
-    throw new SyntaxError("no JSON object in the reply");
+  const attempts = [
+    trimmed,
+    // The whole reply wrapped in one fence (greedy, so fences inside strings stay intact).
+    trimmed.match(/^```(?:json)?\s*([\s\S]*)```$/i)?.[1],
+    // Text around the object: from the first "{" to the last "}".
+    trimmed.includes("{") ? trimmed.slice(trimmed.indexOf("{"), trimmed.lastIndexOf("}") + 1) : undefined,
+  ];
+  for (const candidate of attempts) {
+    if (!candidate) continue;
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // try the next way of reading it
+    }
   }
+  throw new SyntaxError("no JSON object in the reply");
 }
 
 /** The instruction used when a provider can't enforce a schema itself. */

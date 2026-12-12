@@ -366,6 +366,8 @@ CHANGELOG_MODEL=gpt-5-mini
 OPENAI_API_KEY=sk-...
 ```
 
+**Upgrading from an earlier version:** `REVIEW_MODEL` used to set the model for e2e analysis too. Now it only affects reviews, and `AI_MODEL` sets the model for every task. Before switching providers, remove an old `REVIEW_MODEL=claude-...` line. If you don't, the bot stops at startup and says so.
+
 `AI_API_KEY`, `AI_BASE_URL`, `AI_STRUCTURED_OUTPUT` and `AI_REASONING_EFFORT` apply to `AI_PROVIDER` only. A task that uses another provider reads that provider's own key variable. Missing models, keys or addresses stop the bot at startup with a message saying what to set.
 
 **Self-hosted models.** With Ollama on the VM itself, the bot in Docker reaches it with `AI_BASE_URL=http://host.docker.internal:11434/v1`. Add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service in `docker-compose.yml` on Linux. Nothing leaves your network then, but small local models write noticeably weaker reviews. Use the largest model your hardware runs well.
@@ -375,8 +377,9 @@ OPENAI_API_KEY=sk-...
 - Claude uses structured outputs.
 - OpenAI-style APIs get a strict JSON schema.
 - If a server rejects that, the bot falls back to plain JSON mode, then to describing the schema in the prompt, and logs a warning. Set `AI_STRUCTURED_OUTPUT` to skip the failed attempts.
-- An answer that doesn't match the schema gets one request to fix it. After that, the job is retried later like any other temporary failure.
-- The `*_EFFORT` settings go to Claude as effort and to OpenAI as `reasoning_effort`. For other providers they are off by default, since many models reject them. Set `AI_REASONING_EFFORT=on` to send them anyway. If a model refuses the setting, the bot stops sending it.
+- An answer that doesn't match the schema gets one request to fix it. If that fails too, the bot reports the failure on the MR instead of paying to resend the whole diff.
+- The `*_EFFORT` settings go to Claude as effort and to OpenAI as `reasoning_effort`. For other providers they are off by default, since many models reject them. Set `AI_REASONING_EFFORT=on` to send them anyway. If a model rejects `max` or `xhigh`, the bot steps down one level at a time. If it rejects `high`, the bot stops sending effort.
+- Replies from OpenAI-style APIs are streamed, so slow reasoning models don't run into HTTP timeouts on large MRs.
 
 **Adding a provider.**
 

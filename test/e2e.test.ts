@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
-import { aiFor } from "./helpers.js";
+import { aiFor, writeChatCompletion } from "./helpers.js";
 import { openDb } from "../src/db.js";
 import { GitLabClient } from "../src/gitlab/client.js";
 import { Queue } from "../src/queue.js";
@@ -154,8 +154,9 @@ it("reviews an MR end to end from a webhook", async () => {
 /** Answers like an OpenAI-compatible Chat Completions API (OpenAI, Grok, Gemini, Ollama...). */
 const openAiRequests: any[] = [];
 const fakeOpenAi = createServer(async (req, res) => {
-  openAiRequests.push({ url: req.url, headers: req.headers, body: await body(req) });
-  json(res, {
+  const request = await body(req);
+  openAiRequests.push({ url: req.url, headers: req.headers, body: request });
+  writeChatCompletion(res, request, {
     id: "chatcmpl-1", object: "chat.completion", created: 0, model: "grok-test",
     choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(review), refusal: null } }],
     usage: { prompt_tokens: 1100, completion_tokens: 250, total_tokens: 1350 },
@@ -188,6 +189,7 @@ it("posts the same review through another provider (xAI Grok preset)", async () 
     expect(req.body.response_format.type).toBe("json_schema");
     expect(req.body.response_format.json_schema).toMatchObject({ name: "code_review", strict: true });
     expect(req.body.reasoning_effort).toBeUndefined();
+    expect(req.body.stream).toBe(true);
     expect(req.body.messages[0].role).toBe("system");
     expect(req.body.messages[1].content).toContain("     3 +   return t - discount;");
 

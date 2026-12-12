@@ -5,6 +5,7 @@ import { z } from "zod";
 import { AiError, createAiClients, createProvider, resolveSpecs, type AiSettings } from "../src/ai/index.js";
 import { OpenAiCompatibleProvider } from "../src/ai/openaiCompatible.js";
 import { extractJson, toStrictJsonSchema } from "../src/ai/schema.js";
+import { writeChatCompletion } from "./helpers.js";
 
 const Schema = z.object({
   verdict: z.enum(["ok", "bad"]),
@@ -29,6 +30,14 @@ describe("schema helpers", () => {
     expect(extractJson('```json\n{"a":1}\n```')).toEqual({ a: 1 });
     expect(extractJson('Sure! Here it is: {"a":{"b":2}} Hope that helps.')).toEqual({ a: { b: 2 } });
     expect(() => extractJson("no json here")).toThrow();
+  });
+
+  it("keeps code blocks inside string fields intact", () => {
+    const withSnippet = { body: "Use this instead:\n```ts\nconst x = 1;\n```\nand ```y``` too" };
+    const raw = JSON.stringify(withSnippet);
+    expect(extractJson(raw)).toEqual(withSnippet);
+    expect(extractJson("```json\n" + raw + "\n```")).toEqual(withSnippet);
+    expect(extractJson("Here you go:\n" + raw)).toEqual(withSnippet);
   });
 });
 
@@ -72,6 +81,13 @@ describe("settings", () => {
     expect(() => resolveSpecs({ AI_PROVIDER: "xai", AI_MODEL: "grok-4" }, {})).toThrow("Set XAI_API_KEY (or AI_API_KEY)");
     expect(() => resolveSpecs({ ...base, REVIEW_PROVIDER: "gemini" }, { GEMINI_API_KEY: "g" })).toThrow("Set REVIEW_MODEL");
     expect(() => resolveSpecs({ AI_PROVIDER: "openai-compatible", AI_MODEL: "m" }, {})).toThrow("Set AI_BASE_URL");
+    // A REVIEW_MODEL=claude-... left over in an old .env, after switching to OpenAI:
+    expect(() => resolveSpecs({ AI_PROVIDER: "openai", AI_MODEL: "gpt-5", REVIEW_MODEL: "claude-opus-5-5" }, { OPENAI_API_KEY: "k" })).toThrow(
+      "REVIEW_MODEL=claude-opus-5-5 is a Claude model, but the review task uses OpenAI (ChatGPT models). Remove REVIEW_MODEL or set it to a OpenAI (ChatGPT models) model (e.g. gpt-5), or set REVIEW_PROVIDER=anthropic.",
+    );
+    expect(() => resolveSpecs({ AI_PROVIDER: "xai", AI_MODEL: "claude-opus-5-5" }, { XAI_API_KEY: "k" })).toThrow("AI_MODEL=claude-opus-5-5 is a Claude model");
+    // ...but a custom gateway may well serve Claude under that name.
+    expect(resolveSpecs({ AI_PROVIDER: "openai-compatible", AI_MODEL: "claude-opus-5-5", AI_BASE_URL: "http://gw/v1" }, {}).review.model).toBe("claude-opus-5-5");
     // A local Ollama needs no key.
     expect(resolveSpecs({ AI_PROVIDER: "ollama", AI_MODEL: "qwen" }, {}).review.apiKey).toBeUndefined();
   });
@@ -85,8 +101,10 @@ describe("settings", () => {
 });
 
 // ---- OpenAI-compatible adapter against a scripted fake server ----
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: any };
 let script: Reply[] = [];
+/** When set, answers every request instead of the script. */
+let handler: ((request: any) => Reply) | undefined;
 const requests: any[] = [];
 const completion = (content: string, extra: object = {}) => ({
   body: {
@@ -95,7 +113,10 @@ const completion = (content: string, extra: object = {}) => ({
     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
   },
 });
-const apiError = (status: number, message: string): Reply => ({ status, body: { error: { message, type: "invalid_request_error" } } });
+const apiError = (status: number, message: string, param: string | null = null): Reply => ({
+  status,
+  body: { error: { message, type: "invalid_request_error", param } },
+});
 
 function readBody(req: IncomingMessage): Promise<any> {
   return new Promise((resolve) => {
@@ -105,24 +126,28 @@ function readBody(req: IncomingMessage): Promise<any> {
   });
 }
 const server = createServer(async (req, res: ServerResponse) => {
-  requests.push(await readBody(req));
-  const next = script.shift() ?? apiError(500, "script exhausted");
-  res.writeHead(next.status ?? 200, { "content-type": "application/json" }).end(JSON.stringify(next.body));
+  const request = await readBody(req);
+  requests.push(request);
+  const next = handler ? handler(request) : (script.shift() ?? apiError(500, "script exhausted"));
+  if (next.status && next.status !== 200) res.writeHead(next.status, { "content-type": "application/json" }).end(JSON.stringify(next.body));
+  else writeChatCompletion(res, request, next.body);
 });
 let url = "";
 beforeAll(() => new Promise<void>((r) => server.listen(0, "127.0.0.1", () => ((url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`), r()))));
 afterAll(() => server.close());
 beforeEach(() => {
   script = [];
+  handler = undefined;
   requests.length = 0;
 });
 
 const provider = (over: Partial<ConstructorParameters<typeof OpenAiCompatibleProvider>[0]> = {}) =>
   new OpenAiCompatibleProvider({ provider: "openai", model: "gpt-test", apiKey: "k", baseURL: url, structuredOutput: "json_schema", reasoningEffort: true, maxRetries: 0, ...over });
-const ask = (p: OpenAiCompatibleProvider) => p.generate({ system: "SYS", prompt: "PROMPT", schema: Schema, schemaName: "t", effort: "high" });
+const ask = (p: OpenAiCompatibleProvider, effort: "high" | "max" = "high") =>
+  p.generate({ system: "SYS", prompt: "PROMPT", schema: Schema, schemaName: "t", effort });
 
 describe("OpenAI-compatible adapter", () => {
-  it("asks for strict json_schema output with reasoning effort, and validates the reply", async () => {
+  it("streams a strict json_schema request with reasoning effort, and validates the reply", async () => {
     script = [completion(JSON.stringify(good))];
     const res = await ask(provider());
     expect(res).toEqual({ data: good, model: "served-model", usage: { input: 10, output: 5 } });
@@ -130,6 +155,18 @@ describe("OpenAI-compatible adapter", () => {
     expect(r.messages).toEqual([{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }]);
     expect(r.response_format.json_schema).toMatchObject({ name: "t", strict: true, schema: { additionalProperties: false } });
     expect(r.reasoning_effort).toBe("high");
+    expect(r.stream).toBe(true);
+    expect(r.stream_options).toEqual({ include_usage: true });
+  });
+
+  it("stops asking for streamed token use if the server rejects stream_options", async () => {
+    const p = provider();
+    script = [apiError(400, "Unrecognized request argument supplied: stream_options"), completion(JSON.stringify(good))];
+    const res = await ask(p);
+    expect(res.data).toEqual(good);
+    expect(res.usage).toEqual({ input: 0, output: 0 });
+    expect(requests[1].stream_options).toBeUndefined();
+    expect(requests[1].response_format.type).toBe("json_schema"); // nothing else stepped down
   });
 
   it("asks once more when the reply doesn't match the schema", async () => {
@@ -142,9 +179,10 @@ describe("OpenAI-compatible adapter", () => {
     expect(retry[3].content).toContain("That reply was not valid (verdict:");
   });
 
-  it("gives up after the corrective retry, as a retryable error", async () => {
+  it("gives up after the corrective retry, without re-queueing the job", async () => {
     script = [completion("nope"), completion("still nope")];
-    await expect(ask(provider())).rejects.toMatchObject({ kind: "invalid_output", retryable: true });
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "invalid_output", retryable: false });
+    expect(requests).toHaveLength(2);
   });
 
   it("steps down to json_object when json_schema is rejected, and remembers", async () => {
@@ -158,6 +196,35 @@ describe("OpenAI-compatible adapter", () => {
     script = [completion(JSON.stringify(good))];
     await ask(p);
     expect(requests).toHaveLength(3); // no failed attempt the second time
+  });
+
+  it("steps a rejected max/xhigh effort down one level at a time", async () => {
+    const p = provider();
+    script = [
+      // OpenAI names the parameter in `param`, not always in the message.
+      apiError(400, "Invalid value: 'max'. Supported values are: 'low', 'medium', and 'high'.", "reasoning_effort"),
+      apiError(400, "Invalid value for reasoning_effort: 'xhigh'"),
+      completion(JSON.stringify(good)),
+      completion(JSON.stringify(good)),
+      completion(JSON.stringify(good)),
+    ];
+    await ask(p, "max");
+    expect(requests.map((r) => r.reasoning_effort)).toEqual(["max", "xhigh", "high"]);
+    expect(p.reasoningEffortCap).toBe("high");
+    await ask(p, "max"); // remembered
+    await ask(p, "high");
+    expect(requests.slice(3).map((r) => r.reasoning_effort)).toEqual(["high", "high"]);
+  });
+
+  it("steps down once when concurrent requests are rejected together", async () => {
+    const p = provider();
+    const warnings: string[] = [];
+    (p as any).opts.onWarning = (m: string) => warnings.push(m);
+    handler = (r) => (r.response_format?.type === "json_schema" ? apiError(400, "response_format json_schema is not supported") : completion(JSON.stringify(good)));
+    await Promise.all([ask(p), ask(p), ask(p)]);
+    expect(p.structuredMode).toBe("json_object"); // not "prompt"
+    expect(requests.filter((r) => r.response_format?.type === "json_object")).toHaveLength(3);
+    expect(warnings).toHaveLength(1);
   });
 
   it("drops reasoning_effort for models that reject it", async () => {

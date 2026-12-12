@@ -52,7 +52,8 @@ export class AnthropicProvider implements AiProvider {
       throw new AiError("The reply hit the output limit; the input may be too large for one pass", "truncated", false);
     }
     if (!message.parsed_output) {
-      throw new AiError("The reply did not match the expected format", "invalid_output", true);
+      // Not retryable: structured outputs constrain the reply, so a mismatch won't fix itself.
+      throw new AiError("The reply did not match the expected format", "invalid_output", false);
     }
     return {
       data: message.parsed_output as T,
