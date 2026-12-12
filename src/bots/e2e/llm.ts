@@ -1,9 +1,7 @@
-import type Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
+import type { AiProvider, Effort } from "../../ai/index.js";
 import type { MergeRequest } from "../../gitlab/client.js";
 import type { ParsedFileDiff } from "../review/diff.js";
-import { ReviewRefusedError } from "../review/llm.js";
 import { describeHistory, type TestHistory } from "./history.js";
 import type { Failure } from "./results.js";
 
@@ -89,29 +87,18 @@ ${logs || "(none)"}
 Triage every failure above by its id.`;
 }
 
-export async function triageWithClaude(
-  client: Anthropic,
+export async function triageWithAi(
+  ai: AiProvider,
   input: TriageInput,
-  opts: { model: string; effort: "low" | "medium" | "high" | "xhigh" | "max" },
+  effort: Effort,
 ): Promise<{ triage: Triage; model: string; usage: { input: number; output: number } }> {
-  const stream = client.beta.messages.stream({
-    model: opts.model,
-    max_tokens: 64000,
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    output_config: { effort: opts.effort, format: betaZodOutputFormat(TriageSchema) },
+  const res = await ai.generate({
     system: SYSTEM_PROMPT,
-    messages: [{ role: "user", content: buildTriagePrompt(input) }],
+    prompt: buildTriagePrompt(input),
+    schema: TriageSchema,
+    schemaName: "e2e_failure_triage",
+    effort,
+    maxOutputTokens: 64000,
   });
-  const message = await stream.finalMessage();
-  if (message.stop_reason === "refusal") {
-    throw new ReviewRefusedError(`Claude declined to analyse the failures (category: ${message.stop_details?.category ?? "unknown"})`);
-  }
-  if (message.stop_reason === "max_tokens") throw new Error("Failure analysis hit max_tokens");
-  if (!message.parsed_output) throw new Error("Claude returned output that does not match the triage schema");
-  return {
-    triage: message.parsed_output,
-    model: message.model,
-    usage: { input: message.usage.input_tokens, output: message.usage.output_tokens },
-  };
+  return { triage: res.data, model: res.model, usage: res.usage };
 }

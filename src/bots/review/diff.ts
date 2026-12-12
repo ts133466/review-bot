@@ -1,7 +1,7 @@
 /**
  * Parses GitLab's per-file unified diffs so that:
- *  1. Claude sees every line labelled with its line number in the new file, and
- *  2. we can check that a comment Claude returns points at a line GitLab will accept
+ *  1. the AI sees every line labelled with its line number in the new file, and
+ *  2. we can check that a comment the AI returns points at a line GitLab will accept
  *     for an inline comment (an added line, or an unchanged line shown in the diff).
  */
 import picomatch from "picomatch";

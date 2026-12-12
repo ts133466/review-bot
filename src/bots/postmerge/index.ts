@@ -4,7 +4,7 @@ import type { Job } from "../../queue.js";
 import { loadRepoConfig, type RepoConfig } from "../../repoConfig.js";
 import { DEFAULT_IGNORE, selectDiffs } from "../review/diff.js";
 import { MARKERS, parsePayload, upsertBotNote, type BotDeps } from "../shared.js";
-import { categoryFromMr, parseManualEntry, titleAsEntry, writeEntryWithClaude } from "./changelog.js";
+import { categoryFromMr, parseManualEntry, titleAsEntry, writeEntryWithAi } from "./changelog.js";
 import { refSlug, renderPostMergeNote, renderReleaseNotes, type ReleaseItem } from "./render.js";
 import { findMergedBySha, getMerged, saveMerged, type MergedMr, type PipelineResult } from "./store.js";
 
@@ -70,13 +70,10 @@ export async function runPostMergeMr(job: Job, deps: BotDeps): Promise<string | 
     try {
       const diffs = await gitlab.listMergeRequestDiffs(mr.project_id, mr.iid);
       const { files } = selectDiffs(diffs, [...DEFAULT_IGNORE, ...repo.review.ignore], CHANGELOG_DIFF_CHARS);
-      const e = await writeEntryWithClaude(deps.anthropic, mr, files, repo.post_merge.instructions, {
-        model: config.REVIEW_MODEL,
-        effort: config.CHANGELOG_EFFORT,
-      });
+      const e = await writeEntryWithAi(deps.ai.changelog, mr, files, repo.post_merge.instructions, config.CHANGELOG_EFFORT);
       Object.assign(m, { entry: e.entry, category: e.category, userFacing: e.user_facing, breakingNote: e.breaking_change, entrySource: "ai" });
     } catch (e) {
-      log.warn({ err: e, mr: mr.iid }, "release-note entry from Claude failed; using the MR title");
+      log.warn({ err: e, mr: mr.iid }, "AI release-note entry failed; using the MR title");
       Object.assign(m, { entry: titleAsEntry(mr.title), category: categoryFromMr(mr.labels ?? [], mr.title), entrySource: "title" });
     }
   }

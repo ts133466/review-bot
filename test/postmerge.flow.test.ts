@@ -2,12 +2,12 @@
  * The post-merge bot end to end, with fake GitLab and Claude servers:
  * merge -> entry + cleanup -> main pipeline fails, then passes -> manual entry edits -> tag -> release notes.
  */
-import Anthropic from "@anthropic-ai/sdk";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { aiFor } from "./helpers.js";
 import { openDb } from "../src/db.js";
 import { GitLabClient } from "../src/gitlab/client.js";
 import { Queue } from "../src/queue.js";
@@ -155,8 +155,8 @@ it("handles merge, main pipeline, changelog edits and release notes", async () =
   const queue = new Queue(db);
   const gitlab = new GitLabClient(config.GITLAB_URL, config.GITLAB_TOKEN);
   const app = buildServer({ db, queue, webhookSecret: SECRET, botUsername: "bot", reviewDrafts: false, logLevel: "silent" });
-  const anthropic = new Anthropic({ apiKey: "test", baseURL: claudeUrl, maxRetries: 0 });
-  const worker = new Worker(queue, { config, db, gitlab, anthropic, botUsername: "bot", log: app.log }, 50);
+  const ai = aiFor({ provider: "anthropic", model: "claude-opus-5-5", apiKey: "test", baseURL: claudeUrl });
+  const worker = new Worker(queue, { config, db, gitlab, ai, botUsername: "bot", log: app.log }, 50);
 
   let n = 0;
   const send = (payload: object) =>

@@ -1,7 +1,7 @@
 import type { Job } from "../../queue.js";
 import { loadRepoConfig } from "../../repoConfig.js";
 import { DEFAULT_IGNORE, selectDiffs } from "./diff.js";
-import { reviewWithClaude } from "./llm.js";
+import { reviewWithAi } from "./llm.js";
 import { postNotice, postReview } from "./post.js";
 import { parsePayload, type BotDeps } from "../shared.js";
 
@@ -30,10 +30,7 @@ export async function runReview(job: Job, deps: ReviewDeps): Promise<string | un
   }
 
   log.info({ project: mr.project_id, mr: mr.iid, files: files.length, skipped: skipped.length }, "reviewing MR");
-  const { review, usage, model } = await reviewWithClaude(deps.anthropic, mr, files, repo.review.instructions, {
-    model: config.REVIEW_MODEL,
-    effort: config.REVIEW_EFFORT,
-  });
+  const { review, usage, model } = await reviewWithAi(deps.ai.review, mr, files, repo.review.instructions, config.REVIEW_EFFORT);
 
   const result = await postReview({
     gitlab,
@@ -48,6 +45,6 @@ export async function runReview(job: Job, deps: ReviewDeps): Promise<string | un
     model,
     configWarning: warning,
   });
-  log.info({ project: mr.project_id, mr: mr.iid, ...result, tokens: usage }, "review posted");
+  log.info({ project: mr.project_id, mr: mr.iid, ...result, provider: deps.ai.review.provider, model, tokens: usage }, "review posted");
   return undefined;
 }

@@ -31,7 +31,7 @@ const RepoConfigSchema = z.object({
       jobs: z.array(z.string()).min(1).default(DEFAULT_E2E_JOBS),
       /** Start e2e jobs defined with `when: manual` automatically on MR pipelines. */
       run_manual_jobs: z.boolean().default(false),
-      /** Ask Claude to explain failures (false = results table only, no data sent to Claude). */
+      /** Ask the AI to explain failures (false = results table only, nothing sent to the AI). */
       explain_failures: z.boolean().default(true),
       /** Context for explaining failures, e.g. "Tests run against shared staging; 502s from auth are infra." */
       instructions: z.string().max(4000).default(""),
@@ -40,7 +40,7 @@ const RepoConfigSchema = z.object({
   post_merge: z
     .object({
       enabled: z.boolean().default(true),
-      /** Write a release-note entry for each merged MR (sends the MR's title, description and diff to Claude). */
+      /** Write a release-note entry for each merged MR (sends the MR's title, description and diff to the AI provider). */
       changelog: z.boolean().default(true),
       /** Report the default-branch pipeline and its deployments on the merged MR. */
       pipeline_report: z.boolean().default(true),

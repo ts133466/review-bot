@@ -4,7 +4,7 @@ import { loadRepoConfig, type RepoConfig } from "../../repoConfig.js";
 import { DEFAULT_IGNORE, selectDiffs } from "../review/diff.js";
 import { MARKERS, parsePayload, upsertBotNote, type BotDeps } from "../shared.js";
 import { historyFor, passedAfterEarlierFailure, recordRun } from "./history.js";
-import { triageWithClaude, type Triage } from "./llm.js";
+import { triageWithAi, type Triage } from "./llm.js";
 import { renderE2eReport } from "./report.js";
 import { cleanJobLog, collectResults, e2eDidNotRun, e2eMatcher } from "./results.js";
 
@@ -87,14 +87,14 @@ export async function runE2eReport(job: Job, deps: BotDeps): Promise<string | un
 
   if (analysed.length && repo.e2e.explain_failures) {
     try {
-      const out = await triageWithClaude(
-        deps.anthropic,
+      const out = await triageWithAi(
+        deps.ai.e2e,
         await triageInput(deps, mr, results.failedJobs, analysed, history, repo),
-        { model: config.REVIEW_MODEL, effort: config.E2E_EFFORT },
+        config.E2E_EFFORT,
       );
       triage = out.triage;
       model = out.model;
-      log.info({ project: mr.project_id, mr: mr.iid, pipelineId, failures: analysed.length, tokens: out.usage }, "e2e failures analysed");
+      log.info({ project: mr.project_id, mr: mr.iid, pipelineId, failures: analysed.length, provider: deps.ai.e2e.provider, model: out.model, tokens: out.usage }, "e2e failures analysed");
     } catch (e) {
       // The results are still worth posting without the analysis.
       log.error({ err: e, pipelineId }, "e2e failure analysis failed");
