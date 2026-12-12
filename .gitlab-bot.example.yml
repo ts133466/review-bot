@@ -1,0 +1,43 @@
+# Copy into a repository as `.gitlab-bot.yml` on its default branch.
+# Read from the MR's target branch, so an MR can't change its own review settings.
+review:
+  enabled: true
+  # Lowest severity that gets an inline comment: critical | major | minor | nit
+  min_severity: minor
+  # Extra paths to skip (lock files, build output and images are skipped already)
+  ignore:
+    - "docs/**"
+    - "**/*.generated.ts"
+  # Team conventions the reviewer should know about
+  instructions: |
+    Backend is NestJS + TypeORM. Money amounts are integers in cents.
+    Flag raw SQL outside src/repositories/.
+
+e2e:
+  enabled: true
+  # CI job names that run e2e tests (glob, case-insensitive)
+  jobs: ["*e2e*", "*playwright*", "*selenium*"]
+  # Start e2e jobs defined with `when: manual` automatically on MR pipelines
+  run_manual_jobs: false
+  # Ask Claude to explain failures (sends failure messages and job log tails to Anthropic)
+  explain_failures: true
+  # Context that helps tell real bugs from environment problems
+  instructions: |
+    E2E runs against the shared staging environment.
+    "502 Bad Gateway" from auth-service means staging is down (infrastructure).
+
+post_merge:
+  enabled: true
+  # Write a release-note entry for each merged MR
+  changelog: true
+  # Who the entries are written for
+  instructions: Written for shop owners using the admin portal, not for developers.
+  # Report the default-branch pipeline and its deployments on the merged MR
+  pipeline_report: true
+  # Environments to stop after merge; {slug} = source branch as CI_COMMIT_REF_SLUG, {branch} = as is
+  stop_environments: ["review/{slug}"]
+
+release_notes:
+  # Create/update the GitLab Release when a matching tag is pushed (off by default)
+  enabled: true
+  tags: ["v*"]

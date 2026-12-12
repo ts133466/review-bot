@@ -1,0 +1,82 @@
+/**
+ * Optional per-repository settings in `.gitlab-bot.yml`.
+ *
+ * Read from the MR's *target* branch, never the source branch, so an MR can't
+ * switch its own review off or slip in instructions for the reviewer.
+ */
+import { parse } from "yaml";
+import { z } from "zod";
+import type { GitLabClient } from "./gitlab/client.js";
+
+export const CONFIG_FILE = ".gitlab-bot.yml";
+
+export const DEFAULT_E2E_JOBS = ["*e2e*", "*playwright*", "*selenium*", "*end-to-end*"];
+
+const RepoConfigSchema = z.object({
+  review: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** Extra glob patterns to skip, on top of the built-in ones (lock files, build output, images). */
+      ignore: z.array(z.string()).default([]),
+      /** Team conventions for the reviewer, e.g. "We use NestJS; flag raw SQL outside repositories/". */
+      instructions: z.string().max(4000).default(""),
+      /** Lowest severity that gets an inline comment. */
+      min_severity: z.enum(["critical", "major", "minor", "nit"]).default("minor"),
+    })
+    .default({ enabled: true, ignore: [], instructions: "", min_severity: "minor" }),
+  e2e: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** CI job names (glob, case-insensitive) that run e2e tests. Also matched against JUnit suite names. */
+      jobs: z.array(z.string()).min(1).default(DEFAULT_E2E_JOBS),
+      /** Start e2e jobs defined with `when: manual` automatically on MR pipelines. */
+      run_manual_jobs: z.boolean().default(false),
+      /** Ask Claude to explain failures (false = results table only, no data sent to Claude). */
+      explain_failures: z.boolean().default(true),
+      /** Context for explaining failures, e.g. "Tests run against shared staging; 502s from auth are infra." */
+      instructions: z.string().max(4000).default(""),
+    })
+    .default({ enabled: true, jobs: DEFAULT_E2E_JOBS, run_manual_jobs: false, explain_failures: true, instructions: "" }),
+  post_merge: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** Write a release-note entry for each merged MR (sends the MR's title, description and diff to Claude). */
+      changelog: z.boolean().default(true),
+      /** Report the default-branch pipeline and its deployments on the merged MR. */
+      pipeline_report: z.boolean().default(true),
+      /** Environments to stop after merge. `{slug}` is the source branch as CI_COMMIT_REF_SLUG, e.g. "review/{slug}". */
+      stop_environments: z.array(z.string()).default([]),
+      /** Audience and tone for release-note entries, e.g. "Written for bank operations staff, not developers." */
+      instructions: z.string().max(4000).default(""),
+    })
+    .default({ enabled: true, changelog: true, pipeline_report: true, stop_environments: [], instructions: "" }),
+  release_notes: z
+    .object({
+      /** Create or update the GitLab Release for new tags. Off by default: releases are visible to everyone with access. */
+      enabled: z.boolean().default(false),
+      /** Tags that get release notes (glob). */
+      tags: z.array(z.string()).default(["v*"]),
+    })
+    .default({ enabled: false, tags: ["v*"] }),
+});
+
+export type RepoConfig = z.infer<typeof RepoConfigSchema>;
+
+export async function loadRepoConfig(
+  gitlab: GitLabClient,
+  projectId: number,
+  targetBranch: string,
+): Promise<{ config: RepoConfig; warning?: string }> {
+  const raw = await gitlab.getRawFile(projectId, CONFIG_FILE, targetBranch);
+  if (raw === null) return { config: RepoConfigSchema.parse({}) };
+  try {
+    const parsed = RepoConfigSchema.safeParse(parse(raw) ?? {});
+    if (parsed.success) return { config: parsed.data };
+    return {
+      config: RepoConfigSchema.parse({}),
+      warning: `\`${CONFIG_FILE}\` is invalid, defaults used: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+    };
+  } catch {
+    return { config: RepoConfigSchema.parse({}), warning: `\`${CONFIG_FILE}\` is not valid YAML, defaults used.` };
+  }
+}
