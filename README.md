@@ -366,19 +366,36 @@ CHANGELOG_MODEL=gpt-5-mini
 OPENAI_API_KEY=sk-...
 ```
 
-**Upgrading from an earlier version:** `REVIEW_MODEL` used to set the model for e2e analysis too. Now it only affects reviews, and `AI_MODEL` sets the model for every task. Before switching providers, remove an old `REVIEW_MODEL=claude-...` line. If you don't, the bot stops at startup and says so.
+**Upgrading from an earlier version:** `REVIEW_MODEL` used to set the model for e2e analysis and release-note entries too. An existing Claude setup keeps that behaviour: while `AI_MODEL` is unset and a task runs on Claude, e2e analysis and release-note entries still use `REVIEW_MODEL` (unless `E2E_MODEL` or `CHANGELOG_MODEL` is set). Once you set `AI_MODEL`, it sets the model for every task and `REVIEW_MODEL` only affects reviews. At startup the bot logs which provider and model each task uses, and which setting the model came from. Before switching providers, remove an old `REVIEW_MODEL=claude-...` line. If you don't, the bot stops at startup and says so.
 
-`AI_API_KEY`, `AI_BASE_URL`, `AI_STRUCTURED_OUTPUT` and `AI_REASONING_EFFORT` apply to `AI_PROVIDER` only. A task that uses another provider reads that provider's own key variable. Missing models, keys or addresses stop the bot at startup with a message saying what to set.
+**Keys and addresses per task.** `AI_API_KEY`, `AI_BASE_URL`, `AI_STRUCTURED_OUTPUT` and `AI_REASONING_EFFORT` apply to tasks that use `AI_PROVIDER`. For a task on another provider, use `REVIEW_`, `E2E_` or `CHANGELOG_` followed by `API_KEY`, `BASE_URL`, `STRUCTURED_OUTPUT` or `REASONING_EFFORT`. These also override the `AI_*` value for that one task. Otherwise a task reads its provider's usual key variable (`OPENAI_API_KEY`, ...). For example, Claude for everything except reviews, which go to a vLLM server:
 
-**Self-hosted models.** With Ollama on the VM itself, the bot in Docker reaches it with `AI_BASE_URL=http://host.docker.internal:11434/v1`. Add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service in `docker-compose.yml` on Linux. Nothing leaves your network then, but small local models write noticeably weaker reviews. Use the largest model your hardware runs well.
+```ini
+AI_PROVIDER=anthropic
+REVIEW_PROVIDER=openai-compatible
+REVIEW_MODEL=qwen2.5-coder-32b
+REVIEW_BASE_URL=http://vllm.internal:8000/v1
+REVIEW_API_KEY=...                 # if the server needs one
+```
+
+Missing models, keys or addresses stop the bot at startup with a message naming the variable to set.
+
+**Self-hosted models.** With Ollama on the VM itself, the bot in Docker reaches it with `AI_BASE_URL=http://host.docker.internal:11434/v1`. Add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service in `docker-compose.yml` on Linux. Nothing leaves your network then, but small local models write noticeably weaker reviews. Use the largest model your hardware runs well. For Ollama on another host, set `AI_BASE_URL` (or `REVIEW_BASE_URL`, ... if only one task uses Ollama).
+
+**Raise Ollama's context window.** Ollama gives each model a small context window by default (a few thousand tokens) and silently drops whatever doesn't fit, without an error. A large MR would then be reviewed only in part while the review looks normal. The bot logs a warning at startup when a task uses `ollama`. Raise the window to fit your diffs, within what your GPU memory allows:
+
+- for every model: start the Ollama server with `OLLAMA_CONTEXT_LENGTH=32768` (or more), e.g. `environment: OLLAMA_CONTEXT_LENGTH: "32768"` in Ollama's own Docker service, or `systemctl edit ollama` and add `Environment="OLLAMA_CONTEXT_LENGTH=32768"`;
+- or for one model: create a variant with a Modelfile containing `FROM qwen2.5-coder:32b` and `PARAMETER num_ctx 32768`, run `ollama create qwen2.5-coder-32k -f Modelfile`, and set `AI_MODEL=qwen2.5-coder-32k`.
+
+Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (default 400000) and `E2E_MAX_DIFF_CHARS` to fit the window, e.g. `REVIEW_MAX_DIFF_CHARS=80000` for a 32k window.
 
 **How answers are kept in shape.** Every task asks for JSON matching a fixed schema, and the bot checks the answer before using it:
 
 - Claude uses structured outputs.
 - OpenAI-style APIs get a strict JSON schema.
-- If a server rejects that, the bot falls back to plain JSON mode, then to describing the schema in the prompt, and logs a warning. Set `AI_STRUCTURED_OUTPUT` to skip the failed attempts.
+- If a server rejects that, the bot falls back to plain JSON mode, then to describing the schema in the prompt, and logs a warning. Set `AI_STRUCTURED_OUTPUT` (or `REVIEW_STRUCTURED_OUTPUT`, ... for one task) to skip the failed attempts.
 - An answer that doesn't match the schema gets one request to fix it. If that fails too, the bot reports the failure on the MR instead of paying to resend the whole diff.
-- The `*_EFFORT` settings go to Claude as effort and to OpenAI as `reasoning_effort`. For other providers they are off by default, since many models reject them. Set `AI_REASONING_EFFORT=on` to send them anyway. If a model rejects `max` or `xhigh`, the bot steps down one level at a time. If it rejects `high`, the bot stops sending effort.
+- The `*_EFFORT` settings go to Claude as effort and to OpenAI as `reasoning_effort`. For other providers they are off by default, since many models reject them. Set `AI_REASONING_EFFORT=on` (or `REVIEW_REASONING_EFFORT=on`, ... for one task) to send them anyway. If a model rejects `max` or `xhigh`, the bot steps down one level at a time. If it rejects `high`, the bot stops sending effort.
 - Replies from OpenAI-style APIs are streamed, so slow reasoning models don't run into HTTP timeouts on large MRs.
 
 **Adding a provider.**
@@ -395,7 +412,8 @@ OPENAI_API_KEY=sk-...
 | `AI_MODEL` | `claude-opus-5-5` for `anthropic` | required for the other providers |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `AI_API_KEY` | — | the chosen provider's key |
 | `AI_BASE_URL` / `AI_STRUCTURED_OUTPUT` / `AI_REASONING_EFFORT` | from the preset | for `openai-compatible` servers, or to override a preset |
-| `REVIEW_PROVIDER`/`REVIEW_MODEL`, `E2E_PROVIDER`/`E2E_MODEL`, `CHANGELOG_PROVIDER`/`CHANGELOG_MODEL` | `AI_PROVIDER`/`AI_MODEL` | per-task overrides |
+| `REVIEW_PROVIDER`/`REVIEW_MODEL`, `E2E_PROVIDER`/`E2E_MODEL`, `CHANGELOG_PROVIDER`/`CHANGELOG_MODEL` | `AI_PROVIDER`/`AI_MODEL` | per-task overrides. With `AI_MODEL` unset, Claude tasks fall back to `REVIEW_MODEL` (legacy) |
+| `REVIEW_`/`E2E_`/`CHANGELOG_` + `API_KEY`, `BASE_URL`, `STRUCTURED_OUTPUT`, `REASONING_EFFORT` | the `AI_*` value if the task uses `AI_PROVIDER`, else the preset | key, address and options for one task's provider |
 | `REVIEW_EFFORT` | `high` | `low`…`max`: more effort gives deeper reviews at a higher cost |
 | `REVIEW_DRAFTS` | `false` | also review draft MRs |
 | `REVIEW_MAX_COMMENTS` | `20` | inline comments per run; the rest go in the summary |

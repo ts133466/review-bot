@@ -1,4 +1,4 @@
-import { createAiClients, resolveSpecs, TASKS } from "./ai/index.js";
+import { createAiClients, resolveSpecsWithSources, startupWarnings, TASKS } from "./ai/index.js";
 import { pruneHistory } from "./bots/e2e/history.js";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
@@ -10,7 +10,7 @@ import { Worker } from "./worker.js";
 
 async function main() {
   const config = loadConfig();
-  resolveSpecs(config, process.env); // fail fast on missing AI model, key or address
+  const aiSetup = resolveSpecsWithSources(config, process.env); // fail fast on missing AI model, key or address
   const db = openDb(config.DATABASE_PATH);
   // Purge old webhook delivery ids; GitLab only retries recent ones.
   db.prepare(`DELETE FROM webhook_deliveries WHERE received_at < datetime('now', '-7 days')`).run();
@@ -41,7 +41,11 @@ async function main() {
   log.info({ gitlab: config.GITLAB_URL, bot: me.username }, "connected to GitLab");
 
   const ai = createAiClients(config, process.env, (message) => log.warn(message));
-  for (const task of TASKS) log.info({ task, provider: ai[task].provider, model: ai[task].model }, "AI provider");
+  for (const task of TASKS) {
+    const { provider, model } = aiSetup.specs[task];
+    log.info({ task, provider, model, modelFrom: aiSetup.modelSource[task] }, `AI for ${task}: ${provider} ${model}`);
+  }
+  for (const warning of startupWarnings(aiSetup.specs)) log.warn(warning);
 
   const recovered = queue.recoverStuck();
   if (recovered) log.warn({ recovered }, "re-queued jobs interrupted by a restart");

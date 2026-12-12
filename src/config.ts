@@ -17,6 +17,25 @@ const bool = (def: boolean) =>
 const opt = <T extends z.ZodType>(t: T) => z.preprocess((v) => (v === "" ? undefined : v), t.optional());
 const effort = (def: (typeof EFFORTS)[number]) => z.enum(EFFORTS).default(def);
 
+const providerName = opt(z.enum(PROVIDER_NAMES));
+const text = opt(z.string());
+const url = opt(z.string().url());
+const structuredMode = opt(z.enum(STRUCTURED_MODES));
+const onOff = opt(z.enum(["on", "off"]));
+
+/** REVIEW_/E2E_/CHANGELOG_ PROVIDER, MODEL, API_KEY, BASE_URL, STRUCTURED_OUTPUT and REASONING_EFFORT. */
+const taskSettings = <P extends "REVIEW" | "E2E" | "CHANGELOG">(p: P) =>
+  ({
+    [`${p}_PROVIDER`]: providerName,
+    [`${p}_MODEL`]: text,
+    [`${p}_API_KEY`]: text,
+    [`${p}_BASE_URL`]: url,
+    [`${p}_STRUCTURED_OUTPUT`]: structuredMode,
+    [`${p}_REASONING_EFFORT`]: onOff,
+  }) as { [K in `${P}_PROVIDER`]: typeof providerName } & { [K in `${P}_MODEL` | `${P}_API_KEY`]: typeof text } & {
+    [K in `${P}_BASE_URL`]: typeof url;
+  } & { [K in `${P}_STRUCTURED_OUTPUT`]: typeof structuredMode } & { [K in `${P}_REASONING_EFFORT`]: typeof onOff };
+
 const EnvSchema = z.object({
   PORT: z.coerce.number().int().default(8080),
   LOG_LEVEL: z.string().default("info"),
@@ -48,13 +67,15 @@ const EnvSchema = z.object({
   AI_STRUCTURED_OUTPUT: opt(z.enum(STRUCTURED_MODES)),
   /** Send the effort settings to AI_PROVIDER as `reasoning_effort` (OpenAI-compatible APIs only). */
   AI_REASONING_EFFORT: opt(z.enum(["on", "off"])),
-  /** Per-task overrides: provider and model for code review, e2e analysis and release-note entries. */
-  REVIEW_PROVIDER: opt(z.enum(PROVIDER_NAMES)),
-  REVIEW_MODEL: opt(z.string()),
-  E2E_PROVIDER: opt(z.enum(PROVIDER_NAMES)),
-  E2E_MODEL: opt(z.string()),
-  CHANGELOG_PROVIDER: opt(z.enum(PROVIDER_NAMES)),
-  CHANGELOG_MODEL: opt(z.string()),
+  /**
+   * Per-task overrides for code review, e2e analysis and release-note entries: provider, model, and the
+   * key, address, JSON mode and reasoning-effort switch for that task's provider (fall back to AI_* when
+   * the task uses AI_PROVIDER). With AI_MODEL unset and Claude everywhere, REVIEW_MODEL also sets the
+   * e2e and changelog model (legacy behaviour).
+   */
+  ...taskSettings("REVIEW"),
+  ...taskSettings("E2E"),
+  ...taskSettings("CHANGELOG"),
 
   REVIEW_EFFORT: effort("high"),
   /** Review draft MRs too (default: wait until marked ready). */

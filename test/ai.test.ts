@@ -2,7 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { AiError, createAiClients, createProvider, resolveSpecs, type AiSettings } from "../src/ai/index.js";
+import { loadConfig } from "../src/config.js";
+import { AiError, createAiClients, createProvider, resolveSpecs, resolveSpecsWithSources, startupWarnings, type AiSettings } from "../src/ai/index.js";
 import { OpenAiCompatibleProvider } from "../src/ai/openaiCompatible.js";
 import { extractJson, toStrictJsonSchema } from "../src/ai/schema.js";
 import { writeChatCompletion } from "./helpers.js";
@@ -74,6 +75,97 @@ describe("settings", () => {
     );
     expect(s.e2e).toMatchObject({ provider: "openai-compatible", baseURL: "http://vllm:8000/v1", structuredOutput: "json_object", reasoningEffort: true });
     expect(s.review).toMatchObject({ provider: "anthropic", model: "claude-opus-5-5", baseURL: undefined });
+  });
+
+  it("keeps REVIEW_MODEL as the model for every task in an existing Claude setup", () => {
+    // An .env from before providers were swappable: REVIEW_MODEL set, no AI_MODEL.
+    const { specs, modelSource } = resolveSpecsWithSources({ ...base, REVIEW_MODEL: "claude-sonnet-5-5" }, {});
+    expect(specs.review.model).toBe("claude-sonnet-5-5");
+    expect(specs.e2e.model).toBe("claude-sonnet-5-5");
+    expect(specs.changelog.model).toBe("claude-sonnet-5-5");
+    expect(modelSource.review).toBe("REVIEW_MODEL");
+    expect(modelSource.e2e).toMatch(/^REVIEW_MODEL \(legacy/);
+    // Task-specific models still win.
+    expect(resolveSpecs({ ...base, REVIEW_MODEL: "claude-sonnet-5-5", CHANGELOG_MODEL: "claude-haiku-5-5" }, {}).changelog.model).toBe("claude-haiku-5-5");
+  });
+
+  it("drops the legacy REVIEW_MODEL fallback once AI_MODEL is set or the providers differ", () => {
+    const withAiModel = resolveSpecs({ ...base, AI_MODEL: "claude-opus-5-5", REVIEW_MODEL: "claude-sonnet-5-5" }, {});
+    expect(withAiModel.e2e.model).toBe("claude-opus-5-5");
+    // REVIEW_MODEL names an OpenAI model here: it must not leak into the Claude tasks.
+    const mixed = resolveSpecs({ ...base, REVIEW_PROVIDER: "openai", REVIEW_MODEL: "gpt-5" }, { OPENAI_API_KEY: "k" });
+    expect(mixed.e2e).toMatchObject({ provider: "anthropic", model: "claude-opus-5-5" });
+    // A task on Claude while AI_PROVIDER is another provider uses Claude's default, not REVIEW_MODEL.
+    const other = resolveSpecs({ AI_PROVIDER: "openai", REVIEW_MODEL: "gpt-5", E2E_PROVIDER: "anthropic", CHANGELOG_MODEL: "gpt-5-mini" }, { OPENAI_API_KEY: "k" });
+    expect(other.e2e).toMatchObject({ provider: "anthropic", model: "claude-opus-5-5" });
+  });
+
+  it("takes key, address, JSON mode and effort per task, whatever its provider", () => {
+    const s = resolveSpecs(
+      {
+        ...base,
+        REVIEW_PROVIDER: "openai-compatible",
+        REVIEW_MODEL: "llama",
+        REVIEW_BASE_URL: "http://vllm:8000/v1",
+        REVIEW_API_KEY: "rk",
+        REVIEW_STRUCTURED_OUTPUT: "json_object",
+        REVIEW_REASONING_EFFORT: "on",
+        E2E_PROVIDER: "ollama",
+        E2E_MODEL: "qwen",
+        E2E_BASE_URL: "http://gpu-box:11434/v1",
+      },
+      {},
+    );
+    expect(s.review).toMatchObject({ provider: "openai-compatible", baseURL: "http://vllm:8000/v1", apiKey: "rk", structuredOutput: "json_object", reasoningEffort: true });
+    expect(s.e2e).toMatchObject({ provider: "ollama", baseURL: "http://gpu-box:11434/v1", apiKey: undefined, reasoningEffort: false });
+    expect(s.changelog).toMatchObject({ provider: "anthropic", baseURL: undefined });
+  });
+
+  it("lets per-task settings override AI_* for the default provider, and falls back to them", () => {
+    const s = resolveSpecs(
+      { AI_PROVIDER: "openai", AI_MODEL: "gpt-5", AI_API_KEY: "shared", AI_REASONING_EFFORT: "off", CHANGELOG_API_KEY: "cheap", CHANGELOG_REASONING_EFFORT: "on" },
+      {},
+    );
+    expect(s.review).toMatchObject({ apiKey: "shared", reasoningEffort: false });
+    expect(s.changelog).toMatchObject({ apiKey: "cheap", reasoningEffort: true });
+    // A per-task key for one task does not leak into another task on a different provider.
+    expect(() => resolveSpecs({ ...base, REVIEW_PROVIDER: "xai", REVIEW_MODEL: "grok-4", E2E_API_KEY: "x" }, {})).toThrow("Set XAI_API_KEY (or REVIEW_API_KEY)");
+  });
+
+  it("names the per-task variable when a non-default provider lacks an address or key", () => {
+    expect(() => resolveSpecs({ ...base, REVIEW_PROVIDER: "openai-compatible", REVIEW_MODEL: "m" }, {})).toThrow(
+      "Set REVIEW_BASE_URL to the API's address for the review task",
+    );
+    expect(() => resolveSpecs({ ...base, AI_BASE_URL: "http://x/v1", E2E_PROVIDER: "openai-compatible", E2E_MODEL: "m" }, {})).toThrow("Set E2E_BASE_URL");
+    expect(() => resolveSpecs({ ...base, CHANGELOG_PROVIDER: "openai", CHANGELOG_MODEL: "gpt-5" }, {})).toThrow("Set OPENAI_API_KEY (or CHANGELOG_API_KEY)");
+  });
+
+  it("reads the per-task settings from the environment", () => {
+    const env = {
+      GITLAB_URL: "https://gitlab.test",
+      GITLAB_TOKEN: "t",
+      GITLAB_WEBHOOK_SECRET: "0123456789abcdef",
+      REVIEW_PROVIDER: "openai-compatible",
+      REVIEW_MODEL: "llama",
+      REVIEW_BASE_URL: "http://vllm:8000/v1",
+      REVIEW_API_KEY: "rk",
+      REVIEW_STRUCTURED_OUTPUT: "prompt",
+      REVIEW_REASONING_EFFORT: "off",
+      E2E_BASE_URL: "",
+    };
+    const config = loadConfig(env);
+    expect(config).toMatchObject({ REVIEW_BASE_URL: "http://vllm:8000/v1", REVIEW_API_KEY: "rk", REVIEW_STRUCTURED_OUTPUT: "prompt", E2E_BASE_URL: undefined });
+    expect(resolveSpecs(config, env).review).toMatchObject({ baseURL: "http://vllm:8000/v1", apiKey: "rk", structuredOutput: "prompt", reasoningEffort: false });
+    expect(() => loadConfig({ ...env, CHANGELOG_BASE_URL: "not a url" })).toThrow("CHANGELOG_BASE_URL");
+  });
+
+  it("warns at startup that Ollama's context window must be raised", () => {
+    expect(startupWarnings(resolveSpecs(base, {}))).toEqual([]);
+    const w = startupWarnings(resolveSpecs({ ...base, REVIEW_PROVIDER: "ollama", REVIEW_MODEL: "qwen" }, {}));
+    expect(w).toHaveLength(1);
+    expect(w[0]).toContain("The review task uses Ollama");
+    expect(w[0]).toContain("OLLAMA_CONTEXT_LENGTH");
+    expect(w[0]).toContain("num_ctx");
   });
 
   it("explains what's missing", () => {

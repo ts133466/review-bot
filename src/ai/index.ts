@@ -6,8 +6,13 @@
  *   E2E_PROVIDER / E2E_MODEL         override for e2e failure analysis
  *   CHANGELOG_PROVIDER / CHANGELOG_MODEL   override for release-note entries
  *
- * AI_API_KEY, AI_BASE_URL, AI_STRUCTURED_OUTPUT and AI_REASONING_EFFORT apply to AI_PROVIDER.
+ * AI_API_KEY, AI_BASE_URL, AI_STRUCTURED_OUTPUT and AI_REASONING_EFFORT apply to tasks that use AI_PROVIDER.
+ * <TASK>_API_KEY, <TASK>_BASE_URL, <TASK>_STRUCTURED_OUTPUT and <TASK>_REASONING_EFFORT (TASK = REVIEW,
+ * E2E or CHANGELOG) apply to one task, whichever provider it uses, and win over the AI_* values.
  * Any provider can also take its key from its usual variable (OPENAI_API_KEY, XAI_API_KEY, ...).
+ *
+ * Legacy: with AI_MODEL unset and Claude for everything, REVIEW_MODEL also sets the e2e and
+ * changelog model, as it did before providers were swappable.
  */
 import { AnthropicProvider } from "./anthropic.js";
 import { OpenAiCompatibleProvider, type StructuredMode } from "./openaiCompatible.js";
@@ -32,37 +37,61 @@ export interface ProviderSpec {
   maxRetries?: number;
 }
 
-export interface AiSettings {
+type TaskPrefix = "REVIEW" | "E2E" | "CHANGELOG";
+type TaskSettings = {
+  [P in TaskPrefix as `${P}_PROVIDER`]?: ProviderName;
+} & {
+  [P in TaskPrefix as `${P}_MODEL` | `${P}_API_KEY` | `${P}_BASE_URL`]?: string;
+} & {
+  [P in TaskPrefix as `${P}_STRUCTURED_OUTPUT`]?: StructuredMode;
+} & {
+  [P in TaskPrefix as `${P}_REASONING_EFFORT`]?: "on" | "off";
+};
+
+export type AiSettings = TaskSettings & {
   AI_PROVIDER: ProviderName;
   AI_MODEL?: string;
   AI_API_KEY?: string;
   AI_BASE_URL?: string;
   AI_STRUCTURED_OUTPUT?: StructuredMode;
   AI_REASONING_EFFORT?: "on" | "off";
-  REVIEW_PROVIDER?: ProviderName;
-  REVIEW_MODEL?: string;
-  E2E_PROVIDER?: ProviderName;
-  E2E_MODEL?: string;
-  CHANGELOG_PROVIDER?: ProviderName;
-  CHANGELOG_MODEL?: string;
-}
+};
 
-const TASK_KEYS = {
-  review: ["REVIEW_PROVIDER", "REVIEW_MODEL"],
-  e2e: ["E2E_PROVIDER", "E2E_MODEL"],
-  changelog: ["CHANGELOG_PROVIDER", "CHANGELOG_MODEL"],
-} as const;
+const TASK_PREFIX: Record<AiTask, TaskPrefix> = { review: "REVIEW", e2e: "E2E", changelog: "CHANGELOG" };
+
+/** Where each task's model setting came from, for the startup log. */
+export type ModelSource = Record<AiTask, string>;
 
 /** Works out provider, model and credentials for each task. Throws a readable error for anything missing. */
 export function resolveSpecs(s: AiSettings, env: NodeJS.ProcessEnv): Record<AiTask, ProviderSpec> {
-  const out = {} as Record<AiTask, ProviderSpec>;
+  return resolveSpecsWithSources(s, env).specs;
+}
+
+export function resolveSpecsWithSources(s: AiSettings, env: NodeJS.ProcessEnv): { specs: Record<AiTask, ProviderSpec>; modelSource: ModelSource } {
+  const specs = {} as Record<AiTask, ProviderSpec>;
+  const modelSource = {} as ModelSource;
+  const reviewProvider = s.REVIEW_PROVIDER ?? s.AI_PROVIDER;
   for (const task of TASKS) {
-    const [providerKey, modelKey] = TASK_KEYS[task];
+    const P = TASK_PREFIX[task];
+    const providerKey = `${P}_PROVIDER` as const;
+    const modelKey = `${P}_MODEL` as const;
     const provider = s[providerKey] ?? s.AI_PROVIDER;
     const preset: ProviderPreset = PRESETS[provider];
+    // AI_* settings only apply to tasks that use AI_PROVIDER: a Claude model name means nothing to Grok,
+    // and an Ollama address means nothing to OpenAI. Per-task REVIEW_*/E2E_*/CHANGELOG_* settings apply to any provider.
     const isDefault = provider === s.AI_PROVIDER;
-    // AI_MODEL only applies to tasks that use AI_PROVIDER: a Claude model name means nothing to Grok.
-    const model = s[modelKey] ?? (isDefault ? s.AI_MODEL : undefined) ?? preset.defaultModel;
+    const fromDefault = <T>(v: T | undefined) => (isDefault ? v : undefined);
+    // Before providers were swappable, REVIEW_MODEL set the Claude model for every task. Keep that for
+    // existing Claude setups (no AI_MODEL), so e2e analysis and release notes don't silently change model.
+    const legacyModel =
+      task !== "review" && provider === "anthropic" && reviewProvider === "anthropic" && !s.AI_MODEL ? s.REVIEW_MODEL : undefined;
+    const candidates: [string, string | undefined][] = [
+      [modelKey, s[modelKey]],
+      ["AI_MODEL", fromDefault(s.AI_MODEL)],
+      ["REVIEW_MODEL (legacy: also used for e2e and release notes while AI_MODEL is unset)", legacyModel],
+      [`${preset.label} default`, preset.defaultModel],
+    ];
+    const [source, model] = candidates.find(([, v]) => v) ?? ["", undefined];
     if (!model) {
       const key = s[providerKey] ? modelKey : "AI_MODEL";
       throw new AiError(`Set ${key} to a ${preset.label} model, e.g. ${key}=${preset.exampleModel}`, "config", false);
@@ -80,25 +109,44 @@ export function resolveSpecs(s: AiSettings, env: NodeJS.ProcessEnv): Record<AiTa
         false,
       );
     }
-    const apiKey = (isDefault ? s.AI_API_KEY : undefined) ?? preset.apiKeyEnv.map((k) => env[k]).find(Boolean);
+    // The variable to suggest in error messages: AI_* for the default provider, else the task's own.
+    const keyName = (suffix: string) => (isDefault ? `AI_${suffix}` : `${P}_${suffix}`);
+    const apiKey = s[`${P}_API_KEY`] ?? fromDefault(s.AI_API_KEY) ?? preset.apiKeyEnv.map((k) => env[k]).find(Boolean);
     if (preset.apiKeyRequired && !apiKey) {
-      throw new AiError(`Set ${preset.apiKeyEnv[0]} (or AI_API_KEY) for ${preset.label}`, "config", false);
+      throw new AiError(`Set ${preset.apiKeyEnv[0]} (or ${keyName("API_KEY")}) for ${preset.label}`, "config", false);
     }
-    const baseURL = (isDefault ? s.AI_BASE_URL : undefined) ?? ("baseURL" in preset ? preset.baseURL : undefined);
+    const baseURL = s[`${P}_BASE_URL`] ?? fromDefault(s.AI_BASE_URL) ?? ("baseURL" in preset ? preset.baseURL : undefined);
     if (provider === "openai-compatible" && !baseURL) {
-      throw new AiError("Set AI_BASE_URL to the API's address, e.g. http://my-llm-server:8000/v1", "config", false);
+      throw new AiError(
+        `Set ${keyName("BASE_URL")} to the API's address for the ${task} task, e.g. http://my-llm-server:8000/v1`,
+        "config",
+        false,
+      );
     }
-    out[task] = {
+    const effort = s[`${P}_REASONING_EFFORT`] ?? fromDefault(s.AI_REASONING_EFFORT);
+    specs[task] = {
       provider,
       model,
       apiKey,
       baseURL,
-      structuredOutput: (isDefault ? s.AI_STRUCTURED_OUTPUT : undefined) ?? ("structuredOutput" in preset ? preset.structuredOutput : undefined),
-      reasoningEffort:
-        isDefault && s.AI_REASONING_EFFORT ? s.AI_REASONING_EFFORT === "on" : "reasoningEffort" in preset ? preset.reasoningEffort : undefined,
+      structuredOutput:
+        s[`${P}_STRUCTURED_OUTPUT`] ?? fromDefault(s.AI_STRUCTURED_OUTPUT) ?? ("structuredOutput" in preset ? preset.structuredOutput : undefined),
+      reasoningEffort: effort ? effort === "on" : "reasoningEffort" in preset ? preset.reasoningEffort : undefined,
     };
+    modelSource[task] = source;
   }
-  return out;
+  return { specs, modelSource };
+}
+
+/** Warnings worth logging at startup about the chosen providers. */
+export function startupWarnings(specs: Record<AiTask, ProviderSpec>): string[] {
+  const ollama = TASKS.filter((t) => specs[t].provider === "ollama");
+  if (!ollama.length) return [];
+  return [
+    `The ${ollama.join(", ")} task${ollama.length > 1 ? "s use" : " uses"} Ollama. Ollama cuts prompts longer than its context window ` +
+      "without an error (often only a few thousand tokens by default), so large diffs would be reviewed only in part. " +
+      "Raise it: start Ollama with OLLAMA_CONTEXT_LENGTH=32768 (or more), or set num_ctx in the model's Modelfile.",
+  ];
 }
 
 export function createProvider(spec: ProviderSpec, onWarning?: (message: string) => void): AiProvider {
