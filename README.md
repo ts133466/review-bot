@@ -35,15 +35,227 @@ When a tag is pushed, the bot can create or update the **GitLab Release** with n
 
 ## How it works
 
-```
-GitLab ──webhook──▶ /webhooks/gitlab ─┐
-GitLab ◀──API poll── poller ──────────┼─▶ SQLite job queue ─▶ worker ─▶ Claude ─▶ GitLab comments
+### The big picture
+
+```mermaid
+flowchart LR
+  subgraph GL["Your GitLab"]
+    EV["MR, comment, pipeline<br/>and tag events"]
+    API["GitLab REST API"]
+    CI["CI runners"]
+  end
+
+  subgraph VM["Linux VM: gitlab-bots container"]
+    WH["Webhook endpoint<br/>/webhooks/gitlab"]
+    PO["Poller<br/>every 60 s"]
+    Q[("SQLite<br/>jobs + history")]
+    W["Workers"]
+    RB["Review bot"]
+    EB["E2E test bot"]
+    PB["Post-merge bot"]
+  end
+
+  CL["Claude API"]
+
+  EV -- "webhook (GitLab pushes)" --> WH
+  API -- "polling (bot asks)" --> PO
+  WH --> Q
+  PO --> Q
+  Q --> W
+  W --> RB
+  W --> EB
+  W --> PB
+  RB -- "diff" --> CL
+  EB -- "failures, logs, diff" --> CL
+  PB -- "MR text, diff" --> CL
+  RB -- "comments" --> API
+  EB -- "comments, job retries" --> API
+  PB -- "comments, releases,<br/>environment stops" --> API
+  API -. "runs jobs" .-> CI
 ```
 
-- **Webhook mode:** GitLab pushes events. The endpoint checks the secret token, drops repeated deliveries (`X-Gitlab-Event-UUID`), queues a job and answers at once, because GitLab disables webhooks that are slow or keep failing.
-- **Polling mode:** the bot asks the GitLab API for MR and pipeline activity every minute. Needs no webhook and no admin. You can run both modes at once: jobs are de-duplicated per commit, so nothing is reviewed twice.
-- Failed jobs retry with backoff (3 attempts). If one still fails, the bot says so on the MR.
-- The bot comments, reruns CI jobs when asked, stops environments and writes release notes when a repository turns those on. It never approves, merges or pushes code.
+Every event goes through the same steps:
+
+1. **Receive.** GitLab sends a webhook, or the poller finds the change through the API. Either way works, and both can run at once.
+2. **Check.** The webhook endpoint checks the secret token and ignores a delivery it has already seen. It answers GitLab immediately, because GitLab disables webhooks that are slow or keep failing.
+3. **Queue.** The event becomes a job in SQLite. Each job has a key (for example, "review MR 12 at commit `a1b2c3`"), so the same work is never queued twice, even when the webhook and the poller both see it.
+4. **Work.** A worker takes the job. The bot first reads the current state from GitLab, so it never acts on an outdated event: a review is skipped if newer commits arrived in the meantime.
+5. **Retry.** If GitLab or Claude has a temporary problem, the job is retried after 1 and then 4 minutes. If it still fails, the bot says so on the MR. Jobs interrupted by a restart start again.
+
+Which event starts which job:
+
+| GitLab event | Job | Bot |
+|---|---|---|
+| MR opened, reopened, new commits pushed, or marked ready | `review` | Review |
+| Comment `@bot review` | `review` (always runs) | Review |
+| MR pipeline finished | `e2e_report` | E2E |
+| MR pipeline waiting on manual e2e jobs | `e2e_play` (if `run_manual_jobs` is on) | E2E |
+| Comment `@bot retest` | `e2e_run` | E2E |
+| MR merged | `postmerge_mr` | Post-merge |
+| Default-branch pipeline finished | `e2e_report` (records test history) and `postmerge_pipeline` | E2E, Post-merge |
+| Comment `@bot changelog …` | `changelog_edit` | Post-merge |
+| Tag pushed | `release_notes` (if turned on) | Post-merge |
+
+### An MR's life with the bots
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor Dev as Developer
+  participant GL as GitLab
+  participant CI as CI runners
+  participant Bot as gitlab-bots
+  participant AI as Claude
+
+  Dev->>GL: Open MR
+  GL->>Bot: MR opened
+  Bot->>GL: Read diff and .gitlab-bot.yml
+  Bot->>AI: Review these changes
+  AI-->>Bot: Summary, risk, findings
+  Bot->>GL: Inline comments and review summary
+
+  GL->>CI: Run MR pipeline
+  CI-->>GL: An e2e test fails
+  GL->>Bot: Pipeline finished
+  Bot->>GL: Read test report and job logs
+  Bot->>AI: Why did this test fail?
+  AI-->>Bot: Likely cause, evidence, next step
+  Bot->>GL: E2E report comment
+
+  Dev->>GL: Push a fix
+  Note over GL,Bot: The review and the e2e report run again and update their comments
+
+  Dev->>GL: Merge
+  GL->>Bot: MR merged
+  Bot->>AI: Write a release-note entry
+  AI-->>Bot: One sentence, section, breaking change
+  Bot->>GL: After-merge comment, stop review environment
+
+  GL->>CI: Run main pipeline, deploy to staging
+  GL->>Bot: Main pipeline finished
+  Bot->>GL: Update after-merge comment with result and deployment
+
+  Dev->>GL: Push tag v1.4.0
+  GL->>Bot: Tag pushed
+  Bot->>GL: Create release v1.4.0 with release notes
+```
+
+### Review bot
+
+```mermaid
+flowchart TD
+  A["MR opened, new commits, marked ready,<br/>or @bot review"] --> B{"Still open, not a draft,<br/>and still the latest commit?"}
+  B -- no --> S["Skip"]
+  B -- yes --> C["Read .gitlab-bot.yml<br/>from the target branch"]
+  C --> D["Get the diff and drop lock files,<br/>build output and ignored paths"]
+  D --> E["Number every line and send it to Claude<br/>with the team's conventions"]
+  E --> F["Claude returns a summary, a risk level,<br/>and findings with file and line"]
+  F --> G{"For each finding"}
+  G -- "on a line in the diff" --> H["Inline comment,<br/>with a suggestion for one-line fixes"]
+  G -- "raised in an earlier review" --> I["Not repeated"]
+  G -- "not on a diff line" --> J["Listed in the summary"]
+  H --> K["Create or update the summary comment"]
+  I --> K
+  J --> K
+```
+
+- Settings come from the **target** branch, so an MR can't switch off its own review or slip instructions to the reviewer.
+- The MR's title, description and code are marked as untrusted text for Claude, and Claude gets no tools. Text hidden in an MR can at worst change the wording of a comment.
+- Files left out (too large, ignored, deleted) are listed in the summary, never dropped silently.
+
+### E2E test bot
+
+```mermaid
+flowchart TD
+  A["Pipeline finished"] --> B{"Has e2e jobs<br/>that ran?"}
+  B -- no --> S["Skip"]
+  B -- yes --> C["Read the JUnit test report,<br/>or job results if there is none"]
+  C --> D["Look up each failed test's history"]
+  D --> E["Record this run in the history"]
+  E --> F{"Pipeline on the<br/>default branch?"}
+  F -- yes --> G["History only, no comment"]
+  F -- no --> H{"Any failures?"}
+  H -- no --> I["Report: passed,<br/>plus tests that were flaky on this commit"]
+  H -- yes --> J["Send errors, end of job logs,<br/>MR diff and history to Claude"]
+  J --> K["Cause for each failure:<br/>this MR, test needs update, flaky,<br/>infrastructure or unclear"]
+  K --> L["Create or update the e2e report comment"]
+  I --> L
+```
+
+How the history tells "this MR broke it" from "it was already flaky":
+
+| Signal | Meaning |
+|---|---|
+| The test passed earlier **on the same commit** | Nothing in the code changed, so it's flaky |
+| The test also fails **on the default branch** (e.g. 3 of the last 10 runs) | It was failing before this MR |
+| The test failed, then passed when retried **on the same commit** | Flaky; listed as "Flaky on this commit" |
+| None of the above, and the failure matches code the MR changed | Likely caused by the MR |
+
+`@bot retest` reruns the failed e2e jobs, or all e2e jobs if none failed. It starts manual e2e jobs that haven't run, or starts a new MR pipeline if the latest commit has none. When the rerun finishes, the same report comment is updated.
+
+### Post-merge bot
+
+```mermaid
+flowchart TD
+  M["MR merged"] --> M1["Claude writes a release-note entry,<br/>unless one was set with @bot changelog"]
+  M1 --> M2["Stop review environments<br/>(if configured)"]
+  M2 --> N["After-merge comment on the MR"]
+
+  P["Default-branch pipeline finished"] --> P1["Find the MR by its merge,<br/>squash or head commit"]
+  P1 --> P2["Collect failed jobs and deployments"]
+  P2 --> N
+  P2 -- "pipeline failed" --> P3["Mention the author<br/>in a new comment"]
+
+  C["@bot changelog text, or skip"] --> C1["Save the new entry"]
+  C1 --> N
+
+  T["Tag pushed"] --> T1{"Release notes on,<br/>and the tag matches?"}
+  T1 -- no --> TS["Skip"]
+  T1 -- yes --> T2["Find the previous tag and<br/>the commits in between"]
+  T2 --> T3["Collect the merged MRs<br/>whose commits are in that range"]
+  T3 --> T4["Group their entries by section,<br/>breaking changes first"]
+  T4 --> T5{"Release already exists?"}
+  T5 -- no --> T6["Create the release"]
+  T5 -- "written by the bot" --> T7["Update it"]
+  T5 -- "written by a person" --> T8["Leave it alone"]
+  T6 --> T9["Add 'Released in' to each MR's<br/>after-merge comment"]
+  T7 --> T9
+```
+
+- An MR merged before the bot was installed still appears in release notes, using its title (`fix: Handle empty cart` becomes "Handle empty cart").
+- The bot only edits a release description that still starts with its hidden marker. Delete the marker to take the text over by hand.
+
+### What appears on an MR
+
+Each bot keeps **one** comment per MR and edits it, instead of adding a new comment every time. For example:
+
+> ### 🤖 AI review
+> **Risk:** 🟡 Medium · **Findings:** 🟠 1 major · 🟡 1 minor · reviewed `a1b2c3d4`
+>
+> Adds discount codes to checkout and stores them on the order.
+>
+> 1 new inline comment(s).
+
+> ### 🧪 E2E tests — ❌ 1 failure
+> [Pipeline #1234](#) · `a1b2c3d4` · 41/42 tests passed · 1 failed · 6m 12s
+>
+> **Likely causes:** 🔧 This MR ×1
+>
+> | | Failure | Likely cause | Job |
+> |---|---|---|---|
+> | F1 | checkout.spec.ts › applies discount | 🔧 This MR (high) | [e2e-playwright](#) |
+
+> ### 🚀 After merge
+> **Release note** · ✨ Features
+> > Customers can apply discount codes at checkout.
+>
+> **Pipeline on `main`:** ✅ passed · [#1240](#)
+>
+> 🌐 Deployed to [staging](#)
+
+### What the bot can and can't do
+
+It comments, reruns CI jobs when asked, stops environments and writes release notes when a repository turns those on. It never approves, merges or pushes code.
 
 ## Setup
 
