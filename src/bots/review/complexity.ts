@@ -14,7 +14,10 @@ export type ComplexityLevel = (typeof LEVELS)[number];
 /** Effort for each level, before REVIEW_EFFORT_MIN / REVIEW_EFFORT_MAX are applied. */
 const LEVEL_EFFORT: Record<ComplexityLevel, Effort> = { trivial: "low", small: "medium", medium: "high", large: "xhigh", "very large": "max" };
 
-/** Paths where mistakes tend to be costly, in any repository. Touching one adds a little weight. */
+/**
+ * Paths where mistakes tend to be costly, in any repository. Touching one adds weight and keeps the
+ * effort at least where it was before effort became automatic ("high"), even for a tiny change.
+ */
 export const SENSITIVE_PATHS = [
   "**/migrations/**",
   "**/migrate/**",
@@ -86,9 +89,9 @@ export function assessComplexity(files: ParsedFileDiff[], rules: CompiledRules):
   }
 
   let level: ComplexityLevel = score <= 1 ? "trivial" : score <= 3 ? "small" : score <= 5 ? "medium" : score <= 7 ? "large" : "very large";
-  // Small changes to critical code still deserve a careful look; a small diff keeps it cheap anyway.
+  // Small changes to critical or sensitive code still deserve a careful look; a small diff keeps it cheap anyway.
   if (critical.length) level = atLeast(level, "large");
-  else if (high.length) level = atLeast(level, "medium");
+  else if (high.length || sensitive.length) level = atLeast(level, "medium");
 
   return { level, score, stats: { files: files.length, added, removed, areas }, reasons };
 }

@@ -39,7 +39,7 @@ export interface AiProvider {
 }
 
 /**
- * "quota": rate limit, usage quota or credit exhausted (HTTP 429/402 and the like). A fallback
+ * "quota": rate limit (retryable) or credit/quota used up (not retryable); either way a fallback
  * provider can take over. "api": any other API or network failure.
  */
 export type AiErrorKind = "refused" | "truncated" | "invalid_output" | "api" | "quota" | "config";
@@ -60,13 +60,36 @@ export class AiError extends Error {
   }
 }
 
-const QUOTA_MESSAGE = /quota|rate[ _-]?limit|too many requests|insufficient[ _-]?(credit|balance|funds)|credit balance|billing|resource[ _-]?exhausted|exceeded your/i;
+/** Credit or quota used up: waiting a few minutes won't help, someone has to top up or raise a limit. */
+const EXHAUSTED_MESSAGE =
+  /credit balance|insufficient[ _-]?(credit|credits|balance|funds|quota)|exceeded your current quota|out of credits|payment required/i;
+/** Temporary throttling reported with a status other than 429. */
+const RATE_LIMIT_MESSAGE = /rate[ _-]?limit(ed)?\b|too many requests|resource[ _-]?exhausted/i;
 
-/** True for errors that mean "this provider won't serve us for a while": rate limits, quotas, credit. */
-export function isQuotaError(status: number | undefined, message: string): boolean {
-  if (status === 429 || status === 402) return true;
-  // Some providers report an exhausted balance or quota as 400 or 403 with an explanatory message.
-  return (status === 400 || status === 403) && QUOTA_MESSAGE.test(message);
+/**
+ * Classifies quota errors. "rate_limit": throttled for now, worth retrying later. "exhausted":
+ * credit or quota used up, so retrying the same provider won't help (a fallback provider still can).
+ * Matches specific phrases only, so a misconfigured key or disabled API that merely mentions
+ * billing still surfaces as an ordinary error.
+ */
+export function quotaKind(status: number | undefined, message: string): "rate_limit" | "exhausted" | null {
+  if (status === 402) return "exhausted";
+  // OpenAI reports an empty balance as 429 insufficient_quota.
+  if (status === 429) return EXHAUSTED_MESSAGE.test(message) ? "exhausted" : "rate_limit";
+  if (status === 400 || status === 403) {
+    if (EXHAUSTED_MESSAGE.test(message)) return "exhausted";
+    if (RATE_LIMIT_MESSAGE.test(message)) return "rate_limit";
+  }
+  return null;
+}
+
+/** An AiError for a quota error, or null if it isn't one. */
+export function quotaError(provider: string, status: number | undefined, message: string, headers: unknown): AiError | null {
+  const kind = quotaKind(status, message);
+  if (!kind) return null;
+  return kind === "rate_limit"
+    ? new AiError(`${provider} rate limit reached (${status}): ${message}`, "quota", true, status, retryAfterMs(headers))
+    : new AiError(`${provider} is out of credit or quota (${status}): ${message}`, "quota", false, status);
 }
 
 /** Reads a Retry-After header (seconds or an HTTP date) from an SDK error's headers, in milliseconds. */

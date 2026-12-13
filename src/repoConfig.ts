@@ -102,14 +102,38 @@ export async function loadRepoConfig(
 ): Promise<{ config: RepoConfig; warning?: string }> {
   const raw = await gitlab.getRawFile(projectId, CONFIG_FILE, targetBranch);
   if (raw === null) return { config: RepoConfigSchema.parse({}) };
+  let doc: unknown;
   try {
-    const parsed = RepoConfigSchema.safeParse(parse(raw) ?? {});
-    if (parsed.success) return { config: parsed.data };
-    return {
-      config: RepoConfigSchema.parse({}),
-      warning: `\`${CONFIG_FILE}\` is invalid, defaults used: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-    };
+    doc = parse(raw) ?? {};
   } catch {
     return { config: RepoConfigSchema.parse({}), warning: `\`${CONFIG_FILE}\` is not valid YAML, defaults used.` };
   }
+  // A mistake in one rule drops that rule only, not the rest of the file.
+  const ruleWarning = dropInvalidRules(doc);
+  const parsed = RepoConfigSchema.safeParse(doc);
+  if (parsed.success) return { config: parsed.data, ...(ruleWarning ? { warning: ruleWarning } : {}) };
+  return {
+    config: RepoConfigSchema.parse({}),
+    warning: `\`${CONFIG_FILE}\` is invalid, defaults used: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+  };
+}
+
+/** Removes invalid entries from review.rules in place, and describes what was dropped. */
+function dropInvalidRules(doc: unknown): string | undefined {
+  const review = doc && typeof doc === "object" ? (doc as Record<string, unknown>).review : undefined;
+  if (!review || typeof review !== "object" || !("rules" in review)) return undefined;
+  const r = review as Record<string, unknown>;
+  if (!Array.isArray(r.rules)) {
+    delete r.rules;
+    return `\`${CONFIG_FILE}\`: review.rules must be a list; rules ignored.`;
+  }
+  const problems: string[] = [];
+  r.rules = r.rules.filter((rule, i) => {
+    const res = ReviewRuleSchema.safeParse(rule);
+    if (res.success) return true;
+    const name = rule && typeof rule === "object" && typeof (rule as { name?: unknown }).name === "string" ? ` "${(rule as { name: string }).name.slice(0, 80)}"` : "";
+    problems.push(`rule ${i + 1}${name} (${res.error.issues.map((x) => `${x.path.join(".") || "(rule)"}: ${x.message}`).join("; ")})`);
+    return false;
+  });
+  return problems.length ? `\`${CONFIG_FILE}\`: skipped invalid review rules: ${problems.join("; ")}` : undefined;
 }

@@ -164,7 +164,7 @@ flowchart TD
 - The MR's title, description and code are marked as untrusted text for the AI, and the AI gets no tools. Text hidden in an MR can at worst change the wording of a comment.
 - Files left out (too large, ignored, deleted) are listed in the summary, never dropped silently.
 - **Project rules** (`review.rules` in `.gitlab-bot.yml`) say which parts of the repository matter most, e.g. payments is `critical` and generated clients are `low`. Each rule can add review instructions and its own inline-comment threshold. Critical files are reviewed first and more thoroughly, and they're the last to be left out of an oversized MR.
-- **Effort follows the MR.** With `REVIEW_EFFORT=auto` (the default), the bot rates each MR from trivial to very large by its changed lines, file count, how many areas it spans, sensitive paths (migrations, auth, CI config…) and the importance of the code it touches. It then picks the effort: `low` for a typo fix, up to `xhigh` (or `max`, if allowed) for a large change to critical code. A small change to critical code still gets at least `xhigh`; small diffs keep that cheap. The summary shows the rating and the effort, e.g. *Scope: medium: 312 changed lines in 8 files; touches critical code: Payments · effort **xhigh** (auto)*.
+- **Effort follows the MR.** With `REVIEW_EFFORT=auto` (the default), the bot rates each MR from trivial to very large by its changed lines, file count, how many areas it spans, sensitive paths (migrations, auth, CI config…) and the importance of the code it touches. It then picks the effort: `low` for a typo fix, up to `xhigh` (or `max`, if allowed) for a large change to critical code. A small change to critical code still gets at least `xhigh`, and one to a sensitive path at least `high` (the effort before `auto` existed); small diffs keep that cheap. The summary shows the rating and the effort, e.g. *Scope: medium: 312 changed lines in 8 files; touches critical code: Payments · effort **xhigh** (auto)*.
 
 ### E2E test bot
 
@@ -392,7 +392,8 @@ OPENAI_API_KEY=sk-...
 GEMINI_API_KEY=...
 ```
 
-- The bot switches to the next provider when one reports a quota, rate limit or exhausted credit (HTTP 429, 402, or a quota message), or is down (5xx, unreachable). It does not switch for refusals, malformed replies or a wrong key: those would fail the same way elsewhere or need fixing.
+- The bot switches to the next provider when one reports a rate limit, used-up credit or quota (HTTP 429, 402, or a 400/403 with a specific message such as "credit balance is too low"), or is down (5xx, unreachable). It does not switch for refusals, malformed replies, a wrong key or other configuration errors (e.g. billing not enabled): those would fail the same way elsewhere or need fixing, so they're reported instead.
+- A rate limit is worth retrying later; used-up credit is not. If every provider is out of credit (or you have no fallback), the job fails at once and says so on the MR instead of retrying.
 - A provider that reported a quota is skipped for the time it asked for (`Retry-After`), or `AI_FALLBACK_COOLDOWN_SECONDS` (default 300). Later jobs go straight to a working provider. All tasks share this, so a quota hit during a review also moves e2e analysis over. If every provider is cooling down, the one due back first is tried; if all fail, the job is retried later as usual.
 - Providers in a fallback chain retry a failed request once (instead of the SDK's default two) before the bot moves on.
 - `REVIEW_FALLBACK`, `E2E_FALLBACK` and `CHANGELOG_FALLBACK` override the list for one task; `none` turns fallback off for it.

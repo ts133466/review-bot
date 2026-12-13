@@ -5,7 +5,7 @@ import {
   Cooldowns,
   createAiClients,
   FallbackProvider,
-  isQuotaError,
+  quotaKind,
   parseFallbacks,
   resolveSpecs,
   retryAfterMs,
@@ -106,6 +106,21 @@ describe("FallbackProvider", () => {
     }
   });
 
+  it("falls back when credit is used up, and gives up without retrying when every provider is out", async () => {
+    const broke = () => new AiError("402", "quota", false, 402);
+    const { fp } = setup([broke()], ["ok"]);
+    expect((await fp.generate(req)).fallbacks).toEqual(["anthropic/claude-opus-5-5: out of credit or quota"]);
+
+    const both = setup([broke()], [broke()]);
+    const err = await both.fp.generate(req).catch((e) => e);
+    expect(err).toMatchObject({ kind: "quota", retryable: false });
+    expect(err.message).toContain("out of credit or quota; openai/gpt-5: out of credit or quota");
+
+    // One of them only rate-limited: worth retrying the job later.
+    const mixed = setup([broke()], [quota()]);
+    expect(await mixed.fp.generate(req).catch((e) => e)).toMatchObject({ retryable: true });
+  });
+
   it("reports a retryable error naming every provider when all fail", async () => {
     const { fp } = setup([quota()], [quota()]);
     const err = await fp.generate(req).catch((e) => e);
@@ -125,13 +140,19 @@ describe("FallbackProvider", () => {
 });
 
 describe("quota detection", () => {
-  it("recognises quota and rate-limit errors", () => {
-    expect(isQuotaError(429, "")).toBe(true);
-    expect(isQuotaError(402, "")).toBe(true);
-    expect(isQuotaError(400, "Your credit balance is too low to access the Anthropic API")).toBe(true);
-    expect(isQuotaError(403, "You exceeded your current quota")).toBe(true);
-    expect(isQuotaError(400, "Invalid schema")).toBe(false);
-    expect(isQuotaError(500, "quota")).toBe(false);
+  it("tells passing rate limits from used-up credit", () => {
+    expect(quotaKind(429, "Rate limit reached for requests")).toBe("rate_limit");
+    expect(quotaKind(429, "You exceeded your current quota, please check your plan and billing details. (insufficient_quota)")).toBe("exhausted");
+    expect(quotaKind(402, "")).toBe("exhausted");
+    expect(quotaKind(400, "Your credit balance is too low to access the Anthropic API")).toBe("exhausted");
+    expect(quotaKind(403, "RESOURCE_EXHAUSTED")).toBe("rate_limit");
+  });
+
+  it("doesn't mistake configuration errors that mention billing or quota for quota errors", () => {
+    expect(quotaKind(403, "This API method requires billing to be enabled. Please enable billing on project #123")).toBeNull();
+    expect(quotaKind(403, "Quota project not set for this API key")).toBeNull();
+    expect(quotaKind(400, "Invalid schema")).toBeNull();
+    expect(quotaKind(500, "insufficient credits")).toBeNull();
   });
 
   it("reads Retry-After as seconds or a date", () => {
@@ -270,8 +291,30 @@ describe("project rules", () => {
       { name: "Payments", paths: ["src/payments/**"], importance: "critical", instructions: "Amounts are integer cents." },
       { name: "Docs", paths: ["docs/**"], importance: "normal", instructions: "" },
     ]);
-    const bad = { getRawFile: async () => "review:\n  rules:\n    - name: X\n      importance: urgent\n" } as unknown as GitLabClient;
-    expect((await loadRepoConfig(bad, 1, "main")).warning).toMatch(/review\.rules\.0\.(paths|importance)/);
+  });
+
+  it("drops only the invalid rules, keeping the rest of .gitlab-bot.yml", async () => {
+    const yml = `review:
+  instructions: Money is in cents.
+  ignore: ["docs/**"]
+  rules:
+    - name: Payments
+      paths: ["src/payments/**"]
+      importance: critical
+    - name: Broken
+      importance: urgent
+`;
+    const gitlab = { getRawFile: async () => yml } as unknown as GitLabClient;
+    const { config, warning } = await loadRepoConfig(gitlab, 1, "main");
+    expect(config.review.instructions).toBe("Money is in cents.");
+    expect(config.review.ignore).toEqual(["docs/**"]);
+    expect(config.review.rules.map((r) => r.name)).toEqual(["Payments"]);
+    expect(warning).toMatch(/skipped invalid review rules: rule 2 "Broken" \(.*(paths|importance)/);
+
+    const notList = { getRawFile: async () => "review:\n  instructions: keep me\n  rules: payments\n" } as unknown as GitLabClient;
+    const res = await loadRepoConfig(notList, 1, "main");
+    expect(res.config.review.instructions).toBe("keep me");
+    expect(res.warning).toContain("review.rules must be a list");
   });
 });
 
@@ -296,6 +339,16 @@ describe("complexity and effort", () => {
     const docs = assessComplexity([parsed("docs/a.md", 30), parsed("docs/b.md", 30), parsed("test/x.test.ts", 30)], none);
     expect(docs.reasons).toContain("only tests or docs");
     expect(docs.level).toBe("small");
+  });
+
+  it("never gives a small change to a sensitive path less than the old default effort (high)", () => {
+    const bounds = { bot: "auto", min: "low", max: "xhigh" } as const;
+    for (const path of ["src/auth.ts", "db/migrations/0042_add_index.sql", ".gitlab-ci.yml", "src/security/token.ts"]) {
+      const c = assessComplexity([parsed(path, 5, 5)], none);
+      expect(c.level).toBe("medium");
+      expect(chooseEffort(c, bounds).effort).toBe("high");
+    }
+    expect(chooseEffort(assessComplexity([parsed("src/util.ts", 5, 5)], none), bounds).effort).toBe("low");
   });
 
   it("maps complexity to effort within the bounds, and respects fixed settings", () => {

@@ -39,7 +39,7 @@ export interface FallbackOptions {
   onFallback?: (message: string) => void;
 }
 
-/** Errors that another provider can get around: quota or rate limits, and outages. Not refusals or bad replies. */
+/** Errors that another provider can get around: quota, rate limits, used-up credit, and outages. Not refusals or bad replies. */
 export function shouldFallBack(e: unknown): e is AiError {
   return e instanceof AiError && (e.kind === "quota" || (e.kind === "api" && e.retryable));
 }
@@ -85,15 +85,17 @@ export class FallbackProvider implements AiProvider {
         if (!shouldFallBack(e)) throw e;
         last = e;
         if (e.kind === "quota") cooldowns.set(m.key, e.retryAfterMs ?? this.opts.cooldownMs);
-        why.set(m, e.kind === "quota" ? "quota reached" : "unavailable");
+        why.set(m, e.kind !== "quota" ? "unavailable" : e.retryable ? "quota reached" : "out of credit or quota");
         const next = order[i + 1];
         this.opts.onFallback?.(`${label(m.provider)} ${why.get(m)} (${e.message})` + (next ? `; trying ${label(next.provider)}` : "; no provider left"));
       }
     }
     const failures = order.map((m) => `${label(m.provider)}: ${why.get(m)}`);
     if (this.chain.length === 1) throw last!;
-    // Retryable, so the job tries again later, when a quota may have reset.
-    throw new AiError(`Every AI provider failed: ${failures.join("; ")}. Last error: ${last!.message}`, last!.kind, true, last!.status, last!.retryAfterMs);
+    // Retryable if any of them may recover by itself (rate limit, outage), so the job tries again later.
+    // If they're all out of credit, retrying only repeats the failure: give up and say so on the MR.
+    const retryable = order.some((m) => why.get(m) !== "out of credit or quota");
+    throw new AiError(`Every AI provider failed: ${failures.join("; ")}. Last error: ${last!.message}`, last!.kind, retryable, last!.status, last!.retryAfterMs);
   }
 }
 
