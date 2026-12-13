@@ -1,4 +1,4 @@
-import { createAiClients, resolveSpecsWithSources, startupWarnings, TASKS } from "./ai/index.js";
+import { createAiClients, describeChain, resolveSpecsWithSources, startupWarnings, TASKS } from "./ai/index.js";
 import { pruneHistory } from "./bots/e2e/history.js";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
@@ -42,8 +42,10 @@ async function main() {
 
   const ai = createAiClients(config, process.env, (message) => log.warn(message));
   for (const task of TASKS) {
-    const { provider, model } = aiSetup.specs[task];
-    log.info({ task, provider, model, modelFrom: aiSetup.modelSource[task] }, `AI for ${task}: ${provider} ${model}`);
+    const spec = aiSetup.specs[task];
+    const { provider, model } = spec;
+    const fallbacks = spec.fallbacks?.map((f) => `${f.provider}/${f.model}`);
+    log.info({ task, provider, model, modelFrom: aiSetup.modelSource[task], fallbacks }, `AI for ${task}: ${describeChain(spec)}`);
   }
   for (const warning of startupWarnings(aiSetup.specs)) log.warn(warning);
 

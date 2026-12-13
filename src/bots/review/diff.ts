@@ -21,6 +21,9 @@ export interface ParsedFileDiff {
   annotated: string;
   /** new-file line number -> what GitLab needs to anchor an inline comment there */
   lines: Map<number, LineInfo>;
+  /** Lines added and removed, for sizing the change. */
+  added: number;
+  removed: number;
 }
 
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
@@ -30,6 +33,8 @@ export function parseFileDiff(d: MrDiff): ParsedFileDiff {
   const out: string[] = [];
   let oldNo = 0;
   let newNo = 0;
+  let added = 0;
+  let removed = 0;
 
   for (const raw of d.diff.split("\n")) {
     const hunk = raw.match(HUNK);
@@ -44,9 +49,11 @@ export function parseFileDiff(d: MrDiff): ParsedFileDiff {
       lines.set(newNo, { kind: "added", newLine: newNo });
       out.push(`${pad(newNo)} + ${raw.slice(1)}`);
       newNo++;
+      added++;
     } else if (raw.startsWith("-")) {
       out.push(`${pad("")} - ${raw.slice(1)}`);
       oldNo++;
+      removed++;
     } else if (raw.startsWith(" ")) {
       lines.set(newNo, { kind: "context", newLine: newNo, oldLine: oldNo });
       out.push(`${pad(newNo)}   ${raw.slice(1)}`);
@@ -62,6 +69,8 @@ export function parseFileDiff(d: MrDiff): ParsedFileDiff {
     status: d.new_file ? "added" : d.deleted_file ? "deleted" : d.renamed_file ? "renamed" : "modified",
     annotated: out.join("\n"),
     lines,
+    added,
+    removed,
   };
 }
 
@@ -94,13 +103,20 @@ export interface SelectedDiffs {
   skipped: { path: string; reason: string }[];
 }
 
-export function selectDiffs(diffs: MrDiff[], ignore: string[], maxChars: number): SelectedDiffs {
+/**
+ * Picks the files to send to the model, within `maxChars`. With `priority`, higher-priority files
+ * (e.g. critical modules) claim the budget first, so they are the last to be left out of a large MR;
+ * the files are also returned in that order. Equal priorities keep GitLab's order.
+ */
+export function selectDiffs(diffs: MrDiff[], ignore: string[], maxChars: number, priority?: (path: string) => number): SelectedDiffs {
   const isIgnored = picomatch(ignore, { dot: true });
   const files: ParsedFileDiff[] = [];
   const skipped: SelectedDiffs["skipped"] = [];
   let budget = maxChars;
+  const pathOf = (d: MrDiff) => d.new_path || d.old_path;
+  const ordered = priority ? diffs.map((d, i) => ({ d, i, p: priority(pathOf(d)) })).sort((a, b) => b.p - a.p || a.i - b.i).map((x) => x.d) : diffs;
 
-  for (const d of diffs) {
+  for (const d of ordered) {
     const path = d.new_path || d.old_path;
     if (isIgnored(path)) {
       skipped.push({ path, reason: "ignored by pattern" });

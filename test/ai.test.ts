@@ -347,7 +347,13 @@ describe("OpenAI-compatible adapter", () => {
     script = [apiError(429, "Rate limit reached")];
     const err = await ask(provider()).catch((e) => e);
     expect(err).toBeInstanceOf(AiError);
-    expect(err).toMatchObject({ kind: "api", retryable: true, status: 429 });
+    expect(err).toMatchObject({ kind: "quota", retryable: true, status: 429 });
+
+    script = [apiError(402, "Insufficient credits")];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "quota", status: 402 });
+
+    script = [apiError(500, "boom")];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "api", retryable: true, status: 500 });
 
     script = [apiError(401, "Incorrect API key")];
     await expect(ask(provider())).rejects.toMatchObject({ kind: "api", retryable: false, status: 401 });

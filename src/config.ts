@@ -23,7 +23,7 @@ const url = opt(z.string().url());
 const structuredMode = opt(z.enum(STRUCTURED_MODES));
 const onOff = opt(z.enum(["on", "off"]));
 
-/** REVIEW_/E2E_/CHANGELOG_ PROVIDER, MODEL, API_KEY, BASE_URL, STRUCTURED_OUTPUT and REASONING_EFFORT. */
+/** REVIEW_/E2E_/CHANGELOG_ PROVIDER, MODEL, API_KEY, BASE_URL, STRUCTURED_OUTPUT, REASONING_EFFORT and FALLBACK. */
 const taskSettings = <P extends "REVIEW" | "E2E" | "CHANGELOG">(p: P) =>
   ({
     [`${p}_PROVIDER`]: providerName,
@@ -32,7 +32,8 @@ const taskSettings = <P extends "REVIEW" | "E2E" | "CHANGELOG">(p: P) =>
     [`${p}_BASE_URL`]: url,
     [`${p}_STRUCTURED_OUTPUT`]: structuredMode,
     [`${p}_REASONING_EFFORT`]: onOff,
-  }) as { [K in `${P}_PROVIDER`]: typeof providerName } & { [K in `${P}_MODEL` | `${P}_API_KEY`]: typeof text } & {
+    [`${p}_FALLBACK`]: text,
+  }) as { [K in `${P}_PROVIDER`]: typeof providerName } & { [K in `${P}_MODEL` | `${P}_API_KEY` | `${P}_FALLBACK`]: typeof text } & {
     [K in `${P}_BASE_URL`]: typeof url;
   } & { [K in `${P}_STRUCTURED_OUTPUT`]: typeof structuredMode } & { [K in `${P}_REASONING_EFFORT`]: typeof onOff };
 
@@ -68,6 +69,14 @@ const EnvSchema = z.object({
   /** Send the effort settings to AI_PROVIDER as `reasoning_effort` (OpenAI-compatible APIs only). */
   AI_REASONING_EFFORT: opt(z.enum(["on", "off"])),
   /**
+   * Providers to switch to when a task's provider has reached its quota or rate limit, or is down:
+   * "provider:model" separated by commas, e.g. "openai:gpt-5,gemini:gemini-2.5-pro".
+   * REVIEW_FALLBACK, E2E_FALLBACK and CHANGELOG_FALLBACK override it for one task ("none" = no fallback).
+   */
+  AI_FALLBACK: text,
+  /** Seconds to skip a provider after a quota or rate-limit error, when it didn't say how long to wait. */
+  AI_FALLBACK_COOLDOWN_SECONDS: z.coerce.number().int().min(0).default(300),
+  /**
    * Per-task overrides for code review, e2e analysis and release-note entries: provider, model, and the
    * key, address, JSON mode and reasoning-effort switch for that task's provider (fall back to AI_* when
    * the task uses AI_PROVIDER). With AI_MODEL unset and Claude everywhere, REVIEW_MODEL also sets the
@@ -77,7 +86,15 @@ const EnvSchema = z.object({
   ...taskSettings("E2E"),
   ...taskSettings("CHANGELOG"),
 
-  REVIEW_EFFORT: effort("high"),
+  /**
+   * "auto" (default): chosen per MR from its size, spread and the importance of the code it touches
+   * (see `review.rules` in .gitlab-bot.yml), between REVIEW_EFFORT_MIN and REVIEW_EFFORT_MAX.
+   * Or a fixed level, low...max, for every MR.
+   */
+  REVIEW_EFFORT: z.preprocess((v) => (v === "" ? undefined : v), z.enum(["auto", ...EFFORTS]).default("auto")),
+  /** Bounds for automatic effort, and for a level a repository sets in .gitlab-bot.yml. */
+  REVIEW_EFFORT_MIN: effort("low"),
+  REVIEW_EFFORT_MAX: effort("xhigh"),
   /** Review draft MRs too (default: wait until marked ready). */
   REVIEW_DRAFTS: bool(false),
   /** Rough cap on diff characters sent to the AI per MR; files past this are listed as "not reviewed". */
@@ -108,5 +125,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const issues = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`).join("\n");
     throw new Error(`Invalid configuration:\n${issues}`);
   }
+  const { REVIEW_EFFORT_MIN: min, REVIEW_EFFORT_MAX: max } = parsed.data;
+  if (EFFORTS.indexOf(min) > EFFORTS.indexOf(max)) {
+    throw new Error(`Invalid configuration:\n  REVIEW_EFFORT_MIN (${min}) is above REVIEW_EFFORT_MAX (${max})`);
+  }
   return parsed.data;
 }
+

@@ -1,7 +1,7 @@
 /** Claude, through the official Anthropic SDK. */
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
-import { AiError, type AiProvider, type StructuredRequest, type StructuredResult } from "./types.js";
+import { AiError, isQuotaError, retryAfterMs, type AiProvider, type StructuredRequest, type StructuredResult } from "./types.js";
 
 export interface AnthropicOptions {
   model: string;
@@ -66,7 +66,10 @@ export class AnthropicProvider implements AiProvider {
 function toAiError(e: unknown): unknown {
   if (e instanceof Anthropic.APIConnectionError) return new AiError(`Anthropic API unreachable: ${e.message}`, "api", true);
   if (e instanceof Anthropic.APIError) {
-    const retryable = e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError;
+    if (isQuotaError(e.status, e.message)) {
+      return new AiError(`Anthropic quota or rate limit reached (${e.status}): ${e.message}`, "quota", true, e.status, retryAfterMs(e.headers));
+    }
+    const retryable = e instanceof Anthropic.InternalServerError || (e.status ?? 0) >= 500;
     return new AiError(`Anthropic API error ${e.status}: ${e.message}`, "api", retryable, e.status);
   }
   return e;

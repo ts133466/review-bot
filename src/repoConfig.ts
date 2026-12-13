@@ -6,9 +6,35 @@
  */
 import { parse } from "yaml";
 import { z } from "zod";
+import { EFFORTS } from "./ai/index.js";
 import type { GitLabClient } from "./gitlab/client.js";
 
 export const CONFIG_FILE = ".gitlab-bot.yml";
+
+export const IMPORTANCE = ["critical", "high", "normal", "low"] as const;
+export type Importance = (typeof IMPORTANCE)[number];
+const SEVERITY = z.enum(["critical", "major", "minor", "nit"]);
+
+/**
+ * A part of the codebase that matters more (or less) than the rest, e.g. payments or generated code.
+ * Rules steer how hard the reviewer looks, what it is told, and which findings become comments.
+ */
+const ReviewRuleSchema = z.object({
+  /** Shown to the reviewer and in the summary, e.g. "Payments". */
+  name: z.string().min(1).max(80),
+  /** Files the rule covers (glob, like `ignore`). */
+  paths: z.array(z.string().min(1)).min(1),
+  /**
+   * critical / high: reviewed first and more thoroughly, raise the review effort, and are never the
+   * files dropped when an MR is too large. low: only serious problems are reported. Default normal.
+   */
+  importance: z.enum(IMPORTANCE).default("normal"),
+  /** What the reviewer should check in these files, e.g. "Amounts are integer cents; rounding changes need a test." */
+  instructions: z.string().max(2000).default(""),
+  /** Lowest severity that gets an inline comment in these files (overrides review.min_severity). */
+  min_severity: SEVERITY.optional(),
+});
+export type ReviewRule = z.infer<typeof ReviewRuleSchema>;
 
 export const DEFAULT_E2E_JOBS = ["*e2e*", "*playwright*", "*selenium*", "*end-to-end*"];
 
@@ -21,9 +47,16 @@ const RepoConfigSchema = z.object({
       /** Team conventions for the reviewer, e.g. "We use NestJS; flag raw SQL outside repositories/". */
       instructions: z.string().max(4000).default(""),
       /** Lowest severity that gets an inline comment. */
-      min_severity: z.enum(["critical", "major", "minor", "nit"]).default("minor"),
+      min_severity: SEVERITY.default("minor"),
+      /**
+       * Review effort: "auto" picks it per MR from its size and the importance of what it touches;
+       * low...max fixes it. Unset = the bot's REVIEW_EFFORT. Kept within the bot's REVIEW_EFFORT_MIN/MAX.
+       */
+      effort: z.enum(["auto", ...EFFORTS]).optional(),
+      /** Importance and review instructions for parts of the codebase. The first rules listed win ties. */
+      rules: z.array(ReviewRuleSchema).max(50).default([]),
     })
-    .default({ enabled: true, ignore: [], instructions: "", min_severity: "minor" }),
+    .default({ enabled: true, ignore: [], instructions: "", min_severity: "minor", rules: [] }),
   e2e: z
     .object({
       enabled: z.boolean().default(true),
