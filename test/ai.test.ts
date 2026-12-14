@@ -353,6 +353,10 @@ describe("OpenAI-compatible adapter", () => {
     script = [apiError(402, "Insufficient credits")];
     await expect(ask(provider())).rejects.toMatchObject({ kind: "quota", retryable: false, status: 402 });
 
+    // OpenAI's empty balance arrives as a 429 whose error code says so.
+    script = [{ status: 429, body: { error: { message: "You exceeded your current quota, please check your plan and billing details.", type: "insufficient_quota", param: null, code: "insufficient_quota" } } }];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "quota", retryable: false, status: 429 });
+
     script = [apiError(500, "boom")];
     await expect(ask(provider())).rejects.toMatchObject({ kind: "api", retryable: true, status: 500 });
 

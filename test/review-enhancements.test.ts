@@ -121,6 +121,29 @@ describe("FallbackProvider", () => {
     expect(await mixed.fp.generate(req).catch((e) => e)).toMatchObject({ retryable: true });
   });
 
+  it("keeps the job retryable when a provider skipped for a rate limit will be back soon", async () => {
+    const broke = () => new AiError("402", "quota", false, 402);
+    // A is rate-limited, so the next request tries only B, which is out of credit.
+    const { fp, p1 } = setup([quota(30_000)], ["ok", broke()]);
+    await fp.generate(req);
+    const err = await fp.generate(req).catch((e) => e);
+    expect(p1.calls).toBe(1); // A was skipped, not tried
+    expect(err).toMatchObject({ kind: "quota", retryable: true });
+
+    // A is out of credit instead: nothing will recover by itself.
+    const out = setup([broke()], ["ok", broke()]);
+    await out.fp.generate(req);
+    const err2 = await out.fp.generate(req).catch((e) => e);
+    expect(err2).toMatchObject({ retryable: false });
+    expect(err2.message).not.toContain("quota reached earlier");
+  });
+
+  it("says why a skipped provider is cooling down", async () => {
+    const { fp } = setup([new AiError("402", "quota", false, 402)], ["ok", "ok"]);
+    await fp.generate(req);
+    expect((await fp.generate(req)).fallbacks?.[0]).toMatch(/^anthropic\/claude-opus-5-5: out of credit or quota earlier, skipped for \d+ more min$/);
+  });
+
   it("reports a retryable error naming every provider when all fail", async () => {
     const { fp } = setup([quota()], [quota()]);
     const err = await fp.generate(req).catch((e) => e);
@@ -142,7 +165,13 @@ describe("FallbackProvider", () => {
 describe("quota detection", () => {
   it("tells passing rate limits from used-up credit", () => {
     expect(quotaKind(429, "Rate limit reached for requests")).toBe("rate_limit");
-    expect(quotaKind(429, "You exceeded your current quota, please check your plan and billing details. (insufficient_quota)")).toBe("exhausted");
+    // OpenAI's empty balance: told apart by its error code, not the wording...
+    expect(quotaKind(429, "You exceeded your current quota, please check your plan and billing details.", "insufficient_quota")).toBe("exhausted");
+    // ...because Gemini uses the same wording for an ordinary per-minute rate limit.
+    expect(
+      quotaKind(429, "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits."),
+    ).toBe("rate_limit");
+    expect(quotaKind(429, "Too many requests", "rate_limit_exceeded")).toBe("rate_limit");
     expect(quotaKind(402, "")).toBe("exhausted");
     expect(quotaKind(400, "Your credit balance is too low to access the Anthropic API")).toBe("exhausted");
     expect(quotaKind(403, "RESOURCE_EXHAUSTED")).toBe("rate_limit");

@@ -9,19 +9,30 @@
  */
 import { AiError, type AiProvider, type StructuredRequest, type StructuredResult } from "./types.js";
 
-/** When each provider (by key) may be used again. Shared between every FallbackProvider of one bot. */
+/** Why a provider is being skipped: throttled for now, or out of credit until someone tops it up. */
+export type CooldownReason = "rate_limit" | "exhausted";
+
+/** When each provider (by key) may be used again, and why. Shared between every FallbackProvider of one bot. */
 export class Cooldowns {
-  private until = new Map<string, number>();
+  private until = new Map<string, { at: number; reason: CooldownReason }>();
 
   constructor(private now: () => number = Date.now) {}
 
-  set(key: string, ms: number): void {
-    this.until.set(key, Math.max(this.until.get(key) ?? 0, this.now() + ms));
+  set(key: string, ms: number, reason: CooldownReason = "rate_limit"): void {
+    const prev = this.until.get(key);
+    const at = this.now() + ms;
+    // Keep the later end; the latest report says why.
+    this.until.set(key, { at: Math.max(prev?.at ?? 0, at), reason });
   }
 
   /** Milliseconds left, 0 when usable. */
   left(key: string): number {
-    return Math.max(0, (this.until.get(key) ?? 0) - this.now());
+    return Math.max(0, (this.until.get(key)?.at ?? 0) - this.now());
+  }
+
+  /** Why the provider is cooling down, or undefined when it isn't. */
+  reason(key: string): CooldownReason | undefined {
+    return this.left(key) > 0 ? this.until.get(key)?.reason : undefined;
   }
 }
 
@@ -72,7 +83,9 @@ export class FallbackProvider implements AiProvider {
     // Why each provider ahead of the one that answered didn't, for the comment footer and logs.
     const why = new Map<ChainMember, string>();
     for (const m of this.chain) {
-      if (!order.includes(m)) why.set(m, `quota reached earlier, skipped for ${Math.ceil(cooldowns.left(m.key) / 60_000)} more min`);
+      if (order.includes(m)) continue;
+      const earlier = cooldowns.reason(m.key) === "exhausted" ? "out of credit or quota earlier" : "quota reached earlier";
+      why.set(m, `${earlier}, skipped for ${Math.ceil(cooldowns.left(m.key) / 60_000)} more min`);
     }
 
     let last: AiError | undefined;
@@ -84,7 +97,7 @@ export class FallbackProvider implements AiProvider {
       } catch (e) {
         if (!shouldFallBack(e)) throw e;
         last = e;
-        if (e.kind === "quota") cooldowns.set(m.key, e.retryAfterMs ?? this.opts.cooldownMs);
+        if (e.kind === "quota") cooldowns.set(m.key, e.retryAfterMs ?? this.opts.cooldownMs, e.retryable ? "rate_limit" : "exhausted");
         why.set(m, e.kind !== "quota" ? "unavailable" : e.retryable ? "quota reached" : "out of credit or quota");
         const next = order[i + 1];
         this.opts.onFallback?.(`${label(m.provider)} ${why.get(m)} (${e.message})` + (next ? `; trying ${label(next.provider)}` : "; no provider left"));
@@ -92,9 +105,12 @@ export class FallbackProvider implements AiProvider {
     }
     const failures = order.map((m) => `${label(m.provider)}: ${why.get(m)}`);
     if (this.chain.length === 1) throw last!;
-    // Retryable if any of them may recover by itself (rate limit, outage), so the job tries again later.
+    // Retryable if any provider may recover by itself, so the job tries again later: one tried just now
+    // that was rate-limited or down, or one skipped this time because it is waiting out a rate limit.
     // If they're all out of credit, retrying only repeats the failure: give up and say so on the MR.
-    const retryable = order.some((m) => why.get(m) !== "out of credit or quota");
+    const retryable =
+      order.some((m) => why.get(m) !== "out of credit or quota") ||
+      this.chain.some((m) => !order.includes(m) && cooldowns.reason(m.key) === "rate_limit");
     throw new AiError(`Every AI provider failed: ${failures.join("; ")}. Last error: ${last!.message}`, last!.kind, retryable, last!.status, last!.retryAfterMs);
   }
 }

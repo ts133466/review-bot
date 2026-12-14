@@ -220,7 +220,7 @@ function toAiError(e: unknown, provider: string): unknown {
   if (e instanceof AiError) return e;
   if (e instanceof OpenAI.APIConnectionError) return new AiError(`${provider} API unreachable: ${e.message}`, "api", true);
   if (e instanceof OpenAI.APIError) {
-    const quota = quotaError(provider, e.status, e.message, e.headers);
+    const quota = quotaError(provider, e.status, e.message, e.headers, e.code);
     if (quota) return quota;
     const retryable = e instanceof OpenAI.InternalServerError || (e.status ?? 0) >= 500;
     return new AiError(`${provider} API error ${e.status ?? ""}: ${e.message}`, "api", retryable, e.status);
