@@ -15,7 +15,7 @@
 import OpenAI from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming, ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { describeZodError, extractJson, schemaInstruction, toStrictJsonSchema } from "./schema.js";
-import { AiError, EFFORTS, type AiProvider, type Effort, type StructuredRequest, type StructuredResult } from "./types.js";
+import { AiError, EFFORTS, quotaError, type AiProvider, type Effort, type StructuredRequest, type StructuredResult } from "./types.js";
 
 export const STRUCTURED_MODES = ["json_schema", "json_object", "prompt"] as const;
 export type StructuredMode = (typeof STRUCTURED_MODES)[number];
@@ -220,7 +220,9 @@ function toAiError(e: unknown, provider: string): unknown {
   if (e instanceof AiError) return e;
   if (e instanceof OpenAI.APIConnectionError) return new AiError(`${provider} API unreachable: ${e.message}`, "api", true);
   if (e instanceof OpenAI.APIError) {
-    const retryable = e instanceof OpenAI.RateLimitError || e instanceof OpenAI.InternalServerError;
+    const quota = quotaError(provider, e.status, e.message, e.headers, e.code);
+    if (quota) return quota;
+    const retryable = e instanceof OpenAI.InternalServerError || (e.status ?? 0) >= 500;
     return new AiError(`${provider} API error ${e.status ?? ""}: ${e.message}`, "api", retryable, e.status);
   }
   return e;

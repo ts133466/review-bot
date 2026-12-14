@@ -6,9 +6,35 @@
  */
 import { parse } from "yaml";
 import { z } from "zod";
+import { EFFORTS } from "./ai/index.js";
 import type { GitLabClient } from "./gitlab/client.js";
 
 export const CONFIG_FILE = ".gitlab-bot.yml";
+
+export const IMPORTANCE = ["critical", "high", "normal", "low"] as const;
+export type Importance = (typeof IMPORTANCE)[number];
+const SEVERITY = z.enum(["critical", "major", "minor", "nit"]);
+
+/**
+ * A part of the codebase that matters more (or less) than the rest, e.g. payments or generated code.
+ * Rules steer how hard the reviewer looks, what it is told, and which findings become comments.
+ */
+const ReviewRuleSchema = z.object({
+  /** Shown to the reviewer and in the summary, e.g. "Payments". */
+  name: z.string().min(1).max(80),
+  /** Files the rule covers (glob, like `ignore`). */
+  paths: z.array(z.string().min(1)).min(1),
+  /**
+   * critical / high: reviewed first and more thoroughly, raise the review effort, and are never the
+   * files dropped when an MR is too large. low: only serious problems are reported. Default normal.
+   */
+  importance: z.enum(IMPORTANCE).default("normal"),
+  /** What the reviewer should check in these files, e.g. "Amounts are integer cents; rounding changes need a test." */
+  instructions: z.string().max(2000).default(""),
+  /** Lowest severity that gets an inline comment in these files (overrides review.min_severity). */
+  min_severity: SEVERITY.optional(),
+});
+export type ReviewRule = z.infer<typeof ReviewRuleSchema>;
 
 export const DEFAULT_E2E_JOBS = ["*e2e*", "*playwright*", "*selenium*", "*end-to-end*"];
 
@@ -21,9 +47,16 @@ const RepoConfigSchema = z.object({
       /** Team conventions for the reviewer, e.g. "We use NestJS; flag raw SQL outside repositories/". */
       instructions: z.string().max(4000).default(""),
       /** Lowest severity that gets an inline comment. */
-      min_severity: z.enum(["critical", "major", "minor", "nit"]).default("minor"),
+      min_severity: SEVERITY.default("minor"),
+      /**
+       * Review effort: "auto" picks it per MR from its size and the importance of what it touches;
+       * low...max fixes it. Unset = the bot's REVIEW_EFFORT. Kept within the bot's REVIEW_EFFORT_MIN/MAX.
+       */
+      effort: z.enum(["auto", ...EFFORTS]).optional(),
+      /** Importance and review instructions for parts of the codebase. The first rules listed win ties. */
+      rules: z.array(ReviewRuleSchema).max(50).default([]),
     })
-    .default({ enabled: true, ignore: [], instructions: "", min_severity: "minor" }),
+    .default({ enabled: true, ignore: [], instructions: "", min_severity: "minor", rules: [] }),
   e2e: z
     .object({
       enabled: z.boolean().default(true),
@@ -69,14 +102,38 @@ export async function loadRepoConfig(
 ): Promise<{ config: RepoConfig; warning?: string }> {
   const raw = await gitlab.getRawFile(projectId, CONFIG_FILE, targetBranch);
   if (raw === null) return { config: RepoConfigSchema.parse({}) };
+  let doc: unknown;
   try {
-    const parsed = RepoConfigSchema.safeParse(parse(raw) ?? {});
-    if (parsed.success) return { config: parsed.data };
-    return {
-      config: RepoConfigSchema.parse({}),
-      warning: `\`${CONFIG_FILE}\` is invalid, defaults used: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-    };
+    doc = parse(raw) ?? {};
   } catch {
     return { config: RepoConfigSchema.parse({}), warning: `\`${CONFIG_FILE}\` is not valid YAML, defaults used.` };
   }
+  // A mistake in one rule drops that rule only, not the rest of the file.
+  const ruleWarning = dropInvalidRules(doc);
+  const parsed = RepoConfigSchema.safeParse(doc);
+  if (parsed.success) return { config: parsed.data, ...(ruleWarning ? { warning: ruleWarning } : {}) };
+  return {
+    config: RepoConfigSchema.parse({}),
+    warning: `\`${CONFIG_FILE}\` is invalid, defaults used: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+  };
+}
+
+/** Removes invalid entries from review.rules in place, and describes what was dropped. */
+function dropInvalidRules(doc: unknown): string | undefined {
+  const review = doc && typeof doc === "object" ? (doc as Record<string, unknown>).review : undefined;
+  if (!review || typeof review !== "object" || !("rules" in review)) return undefined;
+  const r = review as Record<string, unknown>;
+  if (!Array.isArray(r.rules)) {
+    delete r.rules;
+    return `\`${CONFIG_FILE}\`: review.rules must be a list; rules ignored.`;
+  }
+  const problems: string[] = [];
+  r.rules = r.rules.filter((rule, i) => {
+    const res = ReviewRuleSchema.safeParse(rule);
+    if (res.success) return true;
+    const name = rule && typeof rule === "object" && typeof (rule as { name?: unknown }).name === "string" ? ` "${(rule as { name: string }).name.slice(0, 80)}"` : "";
+    problems.push(`rule ${i + 1}${name} (${res.error.issues.map((x) => `${x.path.join(".") || "(rule)"}: ${x.message}`).join("; ")})`);
+    return false;
+  });
+  return problems.length ? `\`${CONFIG_FILE}\`: skipped invalid review rules: ${problems.join("; ")}` : undefined;
 }

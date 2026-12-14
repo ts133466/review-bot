@@ -91,7 +91,7 @@ export async function triageWithAi(
   ai: AiProvider,
   input: TriageInput,
   effort: Effort,
-): Promise<{ triage: Triage; model: string; usage: { input: number; output: number } }> {
+): Promise<{ triage: Triage; model: string; usage: { input: number; output: number }; provider?: string; fallbacks?: string[] }> {
   const res = await ai.generate({
     system: SYSTEM_PROMPT,
     prompt: buildTriagePrompt(input),
@@ -100,5 +100,5 @@ export async function triageWithAi(
     effort,
     maxOutputTokens: 64000,
   });
-  return { triage: res.data, model: res.model, usage: res.usage };
+  return { triage: res.data, model: res.model, usage: res.usage, provider: res.provider, fallbacks: res.fallbacks };
 }

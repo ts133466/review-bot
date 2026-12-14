@@ -93,8 +93,12 @@ export async function runE2eReport(job: Job, deps: BotDeps): Promise<string | un
         config.E2E_EFFORT,
       );
       triage = out.triage;
-      model = out.model;
-      log.info({ project: mr.project_id, mr: mr.iid, pipelineId, failures: analysed.length, provider: deps.ai.e2e.provider, model: out.model, tokens: out.usage }, "e2e failures analysed");
+      // After a fallback, name the provider too: the model alone may not say who answered.
+      model = out.fallbacks?.length && out.provider ? `${out.provider}/${out.model}` : out.model;
+      log.info(
+        { project: mr.project_id, mr: mr.iid, pipelineId, failures: analysed.length, provider: out.provider ?? deps.ai.e2e.provider, model: out.model, fallbacks: out.fallbacks, tokens: out.usage },
+        "e2e failures analysed",
+      );
     } catch (e) {
       // The results are still worth posting without the analysis.
       log.error({ err: e, pipelineId }, "e2e failure analysis failed");

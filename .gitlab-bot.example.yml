@@ -12,6 +12,36 @@ review:
   instructions: |
     Backend is NestJS + TypeORM. Money amounts are integers in cents.
     Flag raw SQL outside src/repositories/.
+  # Review effort: auto (picked per MR from its size and the rules below) or low | medium | high | xhigh | max.
+  # Leave out to use the bot's REVIEW_EFFORT. Always kept within the bot's REVIEW_EFFORT_MIN/MAX.
+  effort: auto
+  # How much each part of the codebase matters, and what to check there.
+  #   importance: critical | high | normal (default) | low
+  #     critical/high: reviewed more thoroughly, raise the effort, and are never the files left out of a huge MR.
+  #     low: only problems that would break something.
+  #   instructions: extra requirements for these files (sent to the reviewer only when the MR touches them)
+  #   min_severity: inline-comment threshold for these files (overrides min_severity above)
+  # When several rules cover a file, the most important one sets its importance and min_severity.
+  rules:
+    - name: Payments
+      paths: ["src/payments/**", "src/billing/**"]
+      importance: critical
+      min_severity: nit
+      instructions: |
+        Amounts are integer cents; never floats. Any change to rounding or currency conversion needs a test.
+        Every write to the ledger must happen inside a transaction.
+    - name: Auth
+      paths: ["src/auth/**"]
+      importance: critical
+      instructions: Check for missing permission checks and tokens written to logs.
+    - name: Public API
+      paths: ["src/api/**"]
+      importance: high
+      instructions: Flag breaking changes to request or response shapes.
+    - name: Generated clients
+      paths: ["src/clients/generated/**"]
+      importance: low
+      min_severity: major
 
 e2e:
   enabled: true

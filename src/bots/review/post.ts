@@ -4,6 +4,7 @@ import type { DB } from "../../db.js";
 import { MARKERS, upsertBotNote } from "../shared.js";
 import type { ParsedFileDiff } from "./diff.js";
 import { SEVERITIES, type Finding, type Review, type Severity } from "./llm.js";
+import type { CompiledRules } from "./rules.js";
 
 export const SUMMARY_MARKER = MARKERS.review;
 
@@ -35,8 +36,15 @@ export interface PostInput {
   files: ParsedFileDiff[];
   skipped: { path: string; reason: string }[];
   minSeverity: Severity;
+  /** Project rules: a rule's `min_severity` replaces `minSeverity` for the files it covers. */
+  rules?: CompiledRules;
   maxComments: number;
   model: string;
+  /** Provider that answered, and the ones passed over before it (quota reached, down). */
+  provider?: string;
+  fallbacks?: string[];
+  /** One line on how big the MR is and which effort the review used. */
+  scope?: string;
   configWarning?: string;
 }
 
@@ -55,8 +63,9 @@ export async function postReview(input: PostInput): Promise<PostResult> {
     `INSERT OR IGNORE INTO review_comments (project_id, mr_iid, fingerprint) VALUES (?, ?, ?)`,
   );
 
+  const threshold = (path: string) => input.rules?.forPath(path).minSeverity ?? input.minSeverity;
   const relevant = review.findings
-    .filter((f) => severityAtLeast(f.severity, input.minSeverity))
+    .filter((f) => severityAtLeast(f.severity, threshold(f.path)))
     .sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
 
   const unanchored: Finding[] = [];
@@ -114,6 +123,7 @@ function renderSummary(input: PostInput, unanchored: Finding[], posted: number, 
     SUMMARY_MARKER,
     `### 🤖 AI review`,
     `**Risk:** ${RISK[review.risk]}  ·  **Findings:** ${counts || "none"}  ·  reviewed \`${mr.sha.slice(0, 8)}\``,
+    ...(input.scope ? [`**Scope:** ${input.scope}`] : []),
     review.summary,
   ];
 
@@ -137,8 +147,10 @@ function renderSummary(input: PostInput, unanchored: Finding[], posted: number, 
     );
   }
   if (input.configWarning) parts.push(`⚠️ ${input.configWarning}`);
+  const model = input.provider && !input.model.startsWith(`${input.provider}/`) ? `${input.provider}/${input.model}` : input.model;
+  const fallback = input.fallbacks?.length ? ` (fallback; ${input.fallbacks.join("; ")})` : "";
   parts.push(
-    `<sub>Model: ${input.model}. Comment \`@${input.botUsername} review\` to run again. AI review can be wrong — use your judgment.</sub>`,
+    `<sub>Model: ${model}${fallback}. Comment \`@${input.botUsername} review\` to run again. AI review can be wrong — use your judgment.</sub>`,
   );
   return parts.join("\n\n");
 }

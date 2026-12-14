@@ -148,7 +148,8 @@ flowchart TD
   B -- no --> S["Skip"]
   B -- yes --> C["Read .gitlab-bot.yml<br/>from the target branch"]
   C --> D["Get the diff and drop lock files,<br/>build output and ignored paths"]
-  D --> E["Number every line and send it to the AI<br/>with the team's conventions"]
+  D --> R["Match project rules, rate the MR's complexity<br/>and choose the effort"]
+  R --> E["Number every line and send it to the AI<br/>with the team's conventions and project rules<br/>(falls back to another provider on quota)"]
   E --> F["The AI returns a summary, a risk level,<br/>and findings with file and line"]
   F --> G{"For each finding"}
   G -- "on a line in the diff" --> H["Inline comment,<br/>with a suggestion for one-line fixes"]
@@ -162,6 +163,8 @@ flowchart TD
 - Settings come from the **target** branch, so an MR can't switch off its own review or slip instructions to the reviewer.
 - The MR's title, description and code are marked as untrusted text for the AI, and the AI gets no tools. Text hidden in an MR can at worst change the wording of a comment.
 - Files left out (too large, ignored, deleted) are listed in the summary, never dropped silently.
+- **Project rules** (`review.rules` in `.gitlab-bot.yml`) say which parts of the repository matter most, e.g. payments is `critical` and generated clients are `low`. Each rule can add review instructions and its own inline-comment threshold. Critical files are reviewed first and more thoroughly, and they're the last to be left out of an oversized MR.
+- **Effort follows the MR.** With `REVIEW_EFFORT=auto` (the default), the bot rates each MR from trivial to very large by its changed lines, file count, how many areas it spans, sensitive paths (migrations, auth, CI config…) and the importance of the code it touches. It then picks the effort: `low` for a typo fix, up to `xhigh` (or `max`, if allowed) for a large change to critical code. A small change to critical code still gets at least `xhigh`, and one to a sensitive path at least `high` (the effort before `auto` existed); small diffs keep that cheap. The summary shows the rating and the effort, e.g. *Scope: medium: 312 changed lines in 8 files; touches critical code: Payments · effort **xhigh** (auto)*.
 
 ### E2E test bot
 
@@ -333,7 +336,7 @@ Open an MR in a connected project. The review appears in about 1–3 minutes. Th
 
 ## Per-repository settings
 
-Optional `.gitlab-bot.yml` on the repo's default branch. See [`.gitlab-bot.example.yml`](.gitlab-bot.example.yml). For review: turn it on or off, choose the lowest severity that gets an inline comment, add paths to ignore, and give team conventions to the reviewer. For e2e: job name patterns, auto-starting manual e2e jobs, turning failure analysis off, and context about your test environment. For post-merge: release-note entries on or off, the audience they're written for, pipeline reports, environments to stop. For release notes: on or off, and which tags (default `v*`). The bot reads it from the MR's **target** branch, so an MR can't change its own review settings.
+Optional `.gitlab-bot.yml` on the repo's default branch. See [`.gitlab-bot.example.yml`](.gitlab-bot.example.yml). For review: turn it on or off, choose the lowest severity that gets an inline comment, add paths to ignore, give team conventions to the reviewer, set the effort (`auto` or a level, kept within the bot's `REVIEW_EFFORT_MIN`/`MAX`), and define **rules** for parts of the codebase: importance (`critical`, `high`, `normal`, `low`), extra instructions, and their own `min_severity`. For e2e: job name patterns, auto-starting manual e2e jobs, turning failure analysis off, and context about your test environment. For post-merge: release-note entries on or off, the audience they're written for, pipeline reports, environments to stop. For release notes: on or off, and which tags (default `v*`). The bot reads it from the MR's **target** branch, so an MR can't change its own review settings.
 
 ## Choosing the AI provider
 
@@ -380,6 +383,24 @@ REVIEW_API_KEY=...                 # if the server needs one
 
 Missing models, keys or addresses stop the bot at startup with a message naming the variable to set.
 
+**Fallback when a provider runs out of quota.** List other providers in `AI_FALLBACK` as `provider:model`, in the order to try them:
+
+```ini
+AI_PROVIDER=anthropic
+AI_FALLBACK=openai:gpt-5,gemini:gemini-2.5-pro
+OPENAI_API_KEY=sk-...
+GEMINI_API_KEY=...
+```
+
+- The bot switches to the next provider when one reports a rate limit, used-up credit or quota (HTTP 429, 402, or a 400/403 with a specific message such as "credit balance is too low"), or is down (5xx, unreachable). It does not switch for refusals, malformed replies, a wrong key or other configuration errors (e.g. billing not enabled): those would fail the same way elsewhere or need fixing, so they're reported instead.
+- A rate limit is worth retrying later; used-up credit is not. If every provider is out of credit (or you have no fallback), the job fails at once and says so on the MR instead of retrying.
+- A provider that reported a quota is skipped for the time it asked for (`Retry-After`), or `AI_FALLBACK_COOLDOWN_SECONDS` (default 300). Later jobs go straight to a working provider. All tasks share this, so a quota hit during a review also moves e2e analysis over. If every provider is cooling down, the one due back first is tried; if all fail, the job is retried later as usual.
+- Providers in a fallback chain retry a failed request once (instead of the SDK's default two) before the bot moves on.
+- `REVIEW_FALLBACK`, `E2E_FALLBACK` and `CHANGELOG_FALLBACK` override the list for one task; `none` turns fallback off for it.
+- A fallback on the same provider as the task (e.g. `anthropic:claude-sonnet-5-5`) uses the same key and address. One on `AI_PROVIDER` uses the `AI_*` values. Any other uses its usual key variable and default address, so `openai-compatible` can only be a fallback when it's `AI_PROVIDER` or the task's own provider.
+- The review summary and e2e report name the provider that answered and why the others were passed over. Each switch is logged as a warning, and the startup log shows each task's chain.
+- Data then goes to the fallback provider too: get it approved like the main one.
+
 **Self-hosted models.** With Ollama on the VM itself, the bot in Docker reaches it with `AI_BASE_URL=http://host.docker.internal:11434/v1`. Add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service in `docker-compose.yml` on Linux. Nothing leaves your network then, but small local models write noticeably weaker reviews. Use the largest model your hardware runs well. For Ollama on another host, set `AI_BASE_URL` (or `REVIEW_BASE_URL`, ... if only one task uses Ollama).
 
 **Raise Ollama's context window.** Ollama gives each model a small context window by default (a few thousand tokens) and silently drops whatever doesn't fit, without an error. A large MR would then be reviewed only in part while the review looks normal. The bot logs a warning at startup when a task uses `ollama`. Raise the window to fit your diffs, within what your GPU memory allows:
@@ -414,7 +435,10 @@ Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (defaul
 | `AI_BASE_URL` / `AI_STRUCTURED_OUTPUT` / `AI_REASONING_EFFORT` | from the preset | for `openai-compatible` servers, or to override a preset |
 | `REVIEW_PROVIDER`/`REVIEW_MODEL`, `E2E_PROVIDER`/`E2E_MODEL`, `CHANGELOG_PROVIDER`/`CHANGELOG_MODEL` | `AI_PROVIDER`/`AI_MODEL` | per-task overrides. With `AI_MODEL` unset, Claude tasks fall back to `REVIEW_MODEL` (legacy) |
 | `REVIEW_`/`E2E_`/`CHANGELOG_` + `API_KEY`, `BASE_URL`, `STRUCTURED_OUTPUT`, `REASONING_EFFORT` | the `AI_*` value if the task uses `AI_PROVIDER`, else the preset | key, address and options for one task's provider |
-| `REVIEW_EFFORT` | `high` | `low`…`max`: more effort gives deeper reviews at a higher cost |
+| `AI_FALLBACK` | — | providers to switch to on quota or outage, e.g. `openai:gpt-5,gemini:gemini-2.5-pro`. `REVIEW_`/`E2E_`/`CHANGELOG_FALLBACK` per task (`none` = off) |
+| `AI_FALLBACK_COOLDOWN_SECONDS` | `300` | how long a provider that hit its quota is skipped, when it didn't say |
+| `REVIEW_EFFORT` | `auto` | `auto`: per MR, from its size and the importance of the code it touches. Or a fixed level `low`…`max` (more effort gives deeper reviews at a higher cost) |
+| `REVIEW_EFFORT_MIN` / `REVIEW_EFFORT_MAX` | `low` / `xhigh` | bounds for `auto`, and for a level set in `.gitlab-bot.yml` |
 | `REVIEW_DRAFTS` | `false` | also review draft MRs |
 | `REVIEW_MAX_COMMENTS` | `20` | inline comments per run; the rest go in the summary |
 | `REVIEW_MAX_DIFF_CHARS` | `400000` | files beyond this are listed as "not reviewed", never cut off silently |
@@ -435,7 +459,7 @@ Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (defaul
 
 ## Cost (rough)
 
-With `claude-opus-5-5` ($4 input / $20 output per million tokens), a typical MR (a few hundred changed lines) costs about **$0.10–0.30** per review. Very large MRs cost more. An e2e failure analysis is usually in the same range, and only runs when something failed. A release-note entry runs at low effort and should cost a few cents per merged MR. Other providers' prices differ; check their pricing pages. Each run logs its provider, model and token use (`"review posted"` and `"e2e failures analysed"` lines).
+With `claude-opus-5-5` ($4 input / $20 output per million tokens), a typical MR (a few hundred changed lines) costs about **$0.10–0.30** per review. Very large MRs cost more. With `REVIEW_EFFORT=auto`, small MRs run at lower effort and cost less; lower `REVIEW_EFFORT_MAX` to cap the cost of large ones. An e2e failure analysis is usually in the same range, and only runs when something failed. A release-note entry runs at low effort and should cost a few cents per merged MR. Other providers' prices differ; check their pricing pages. Each run logs its provider, model and token use (`"review posted"` and `"e2e failures analysed"` lines).
 
 ## Development
 

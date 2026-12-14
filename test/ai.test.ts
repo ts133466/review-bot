@@ -347,7 +347,18 @@ describe("OpenAI-compatible adapter", () => {
     script = [apiError(429, "Rate limit reached")];
     const err = await ask(provider()).catch((e) => e);
     expect(err).toBeInstanceOf(AiError);
-    expect(err).toMatchObject({ kind: "api", retryable: true, status: 429 });
+    expect(err).toMatchObject({ kind: "quota", retryable: true, status: 429 });
+
+    // Used-up credit: a fallback can take over, but retrying the same provider won't help.
+    script = [apiError(402, "Insufficient credits")];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "quota", retryable: false, status: 402 });
+
+    // OpenAI's empty balance arrives as a 429 whose error code says so.
+    script = [{ status: 429, body: { error: { message: "You exceeded your current quota, please check your plan and billing details.", type: "insufficient_quota", param: null, code: "insufficient_quota" } } }];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "quota", retryable: false, status: 429 });
+
+    script = [apiError(500, "boom")];
+    await expect(ask(provider())).rejects.toMatchObject({ kind: "api", retryable: true, status: 500 });
 
     script = [apiError(401, "Incorrect API key")];
     await expect(ask(provider())).rejects.toMatchObject({ kind: "api", retryable: false, status: 401 });
