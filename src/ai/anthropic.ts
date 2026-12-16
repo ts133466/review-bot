@@ -27,23 +27,29 @@ export class AnthropicProvider implements AiProvider {
 
   async generate<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
     let message;
+    const format = betaZodOutputFormat(req.schema);
+    req.signal?.throwIfAborted();
+    req.beforeRequest?.();
     try {
-      // Streaming avoids HTTP timeouts on long replies; finalMessage() collects the whole reply.
       message = await this.client.beta.messages
         .stream({
           model: this.model,
           max_tokens: req.maxOutputTokens ?? 64000,
-          // If the model declines for policy reasons, the API retries on a server-chosen fallback model.
-          betas: ["server-side-fallback-2026-07-01"],
-          fallbacks: "default",
-          output_config: { effort: req.effort, format: betaZodOutputFormat(req.schema) },
+          // A refusal is final for a review. Keep the previous behavior for the other bots.
+          ...(req.schemaName === "code_review" ? {} : {
+            betas: ["server-side-fallback-2026-07-01"],
+            fallbacks: "default" as const,
+          }),
+          output_config: { effort: req.effort, format },
           system: req.system,
           messages: [{ role: "user", content: req.prompt }],
-        })
+        }, { signal: req.signal, maxRetries: req.maxRetries })
         .finalMessage();
     } catch (e) {
+      req.signal?.throwIfAborted();
       throw toAiError(e);
     }
+    req.signal?.throwIfAborted();
 
     if (message.stop_reason === "refusal") {
       throw new AiError(`The model declined (category: ${message.stop_details?.category ?? "unknown"})`, "refused", false);
@@ -58,16 +64,18 @@ export class AnthropicProvider implements AiProvider {
     return {
       data: message.parsed_output as T,
       model: message.model,
+      effectiveEffort: message.usage.iterations?.some((i) => i.type === "fallback_message") ? null : req.effort,
       usage: { input: message.usage.input_tokens, output: message.usage.output_tokens },
     };
   }
 }
 
 function toAiError(e: unknown): unknown {
-  if (e instanceof Anthropic.APIConnectionError) return new AiError(`Anthropic API unreachable: ${e.message}`, "api", true);
-  if (e instanceof Anthropic.APIError) {
-    const retryable = e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError;
-    return new AiError(`Anthropic API error ${e.status}: ${e.message}`, "api", retryable, e.status);
+  if (e instanceof Anthropic.APIConnectionError) return new AiError("Anthropic API unreachable", "api", true);
+  if (e instanceof Anthropic.APIError) return AiError.fromApi("Anthropic", e);
+  // finalMessage reports an early EOF without a typed connection error.
+  if (e instanceof Anthropic.AnthropicError && /^(stream|request) ended without /.test(e.message)) {
+    return new AiError("Anthropic stream ended early", "api", true);
   }
   return e;
 }

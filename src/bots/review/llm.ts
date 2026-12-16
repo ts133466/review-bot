@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AiProvider, Effort } from "../../ai/index.js";
+import type { AiProvider, Effort, StructuredRequest } from "../../ai/index.js";
 import type { MergeRequest } from "../../gitlab/client.js";
 import type { ParsedFileDiff } from "./diff.js";
 
@@ -8,7 +8,7 @@ export type Severity = (typeof SEVERITIES)[number];
 
 export const ReviewSchema = z.object({
   summary: z.string().describe("What this MR changes and why, in 2-5 sentences of Markdown."),
-  risk: z.enum(["low", "medium", "high"]).describe("Overall risk of merging as-is."),
+  risk: z.enum(["low", "medium", "high"]).describe("Risk in the reviewed changes only."),
   findings: z.array(
     z.object({
       path: z.string().describe("File path exactly as given in the diff header (the new path)."),
@@ -67,14 +67,16 @@ export async function reviewWithAi(
   files: ParsedFileDiff[],
   repoInstructions: string,
   effort: Effort,
-): Promise<{ review: Review; usage: { input: number; output: number }; model: string }> {
+  options: Pick<StructuredRequest<Review>, "signal" | "beforeRequest" | "maxOutputTokens">,
+) {
   const res = await ai.generate({
     system: SYSTEM_PROMPT,
     prompt: buildUserPrompt(mr, files, repoInstructions),
     schema: ReviewSchema,
     schemaName: "code_review",
     effort,
-    maxOutputTokens: 64000,
+    maxRetries: 0,
+    ...options,
   });
-  return { review: res.data, usage: res.usage, model: res.model };
+  return { review: res.data, usage: res.usage, model: res.model, effectiveEffort: res.effectiveEffort ?? null };
 }

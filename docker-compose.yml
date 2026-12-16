@@ -1,21 +1,36 @@
 services:
   gitlab-bots:
     build: .
-    image: gitlab-bots:latest
+    image: "${BOT_IMAGE:-gitlab-bots:latest}"
+    # A second instance would reclaim jobs still running in the first one.
+    scale: 1
     restart: unless-stopped
-    env_file: .env
+    stop_grace_period: 2m
+    env_file: "${BOT_ENV_FILE:-.env}"
     environment:
+      PORT: "${PORT:-8080}"
       DATABASE_PATH: /app/data/bots.db
       # If your GitLab uses a certificate from an internal CA, uncomment this
       # and the matching volume below:
       # NODE_EXTRA_CA_CERTS: /certs/internal-ca.pem
     ports:
-      - "8080:8080"
+      # Set BOT_BIND_ADDRESS=127.0.0.1 behind a local TLS proxy or for polling.
+      - "${BOT_BIND_ADDRESS:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}"
     volumes:
-      - ./data:/app/data
+      # Existing installations must set BOT_DATA_SOURCE=./data before upgrading.
+      # See docs/ubuntu.md for migration and backup instructions.
+      - "${BOT_DATA_SOURCE:-bot-data}:/app/data"
       # - ./certs/internal-ca.pem:/certs/internal-ca.pem:ro
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  bot-data:

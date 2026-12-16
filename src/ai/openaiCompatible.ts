@@ -79,8 +79,8 @@ export class OpenAiCompatibleProvider implements AiProvider {
       usage.input += reply.usage?.prompt_tokens ?? 0;
       usage.output += reply.usage?.completion_tokens ?? 0;
 
-      if (!reply.answered) throw new AiError("The provider returned no reply", "invalid_output", true);
       if (reply.refusal) throw new AiError(`The model declined: ${reply.refusal}`, "refused", false);
+      if (!reply.finishReason) throw new AiError("The provider stream ended early", "api", true);
       if (reply.finishReason === "content_filter") throw new AiError("The provider's content filter blocked the reply", "refused", false);
       if (reply.finishReason === "length") {
         throw new AiError("The reply hit the output limit; the input may be too large for one pass", "truncated", false);
@@ -89,7 +89,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
       let problem: string;
       try {
         const parsed = req.schema.safeParse(extractJson(reply.content));
-        if (parsed.success) return { data: parsed.data, model: reply.model || this.model, usage };
+        if (parsed.success) return { data: parsed.data, model: reply.model || this.model, effectiveEffort: reply.effort, usage };
         problem = describeZodError(parsed.error);
       } catch (e) {
         problem = (e as Error).message;
@@ -118,6 +118,8 @@ export class OpenAiCompatibleProvider implements AiProvider {
       const params: ChatCompletionCreateParamsStreaming = {
         model: this.model,
         stream: true,
+        // OpenAI reasoning models reject the older max_tokens field. Other servers commonly require it.
+        ...(this.provider === "openai" ? { max_completion_tokens: req.maxOutputTokens } : { max_tokens: req.maxOutputTokens }),
         ...(streamUsage ? { stream_options: { include_usage: true } } : {}),
         messages: [{ role: "system", content: mode === "json_schema" ? req.system : req.system + schemaInstruction(jsonSchema) }, ...conversation],
         ...(mode === "json_schema"
@@ -128,19 +130,20 @@ export class OpenAiCompatibleProvider implements AiProvider {
         ...(effort ? { reasoning_effort: effort } : {}),
       };
 
-      let stream: AsyncIterable<ChatCompletionChunk>;
+      let reply: Reply;
+      req.signal?.throwIfAborted();
+      req.beforeRequest?.();
       try {
-        stream = await this.client.chat.completions.create(params);
+        const stream = await this.client.chat.completions.create(params, { signal: req.signal, maxRetries: req.maxRetries });
+        reply = await collect(stream, effort);
       } catch (e) {
-        if (!(e instanceof OpenAI.BadRequestError)) throw toAiError(e, this.provider);
-        if (this.adaptTo(e, { mode, effort, streamUsage })) continue;
+        req.signal?.throwIfAborted();
+        if (e instanceof OpenAI.BadRequestError && this.adaptTo(e, { mode, effort, streamUsage })) continue;
         throw toAiError(e, this.provider);
       }
-      try {
-        return await collect(stream);
-      } catch (e) {
-        throw toAiError(e, this.provider);
-      }
+      // The SDK can finish iteration normally on abort, even with parseable partial JSON.
+      req.signal?.throwIfAborted();
+      return reply;
     }
   }
 
@@ -185,7 +188,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
 }
 
 interface Reply {
-  answered: boolean;
+  effort: Effort | null;
   content: string;
   refusal: string;
   finishReason: string | null;
@@ -194,14 +197,13 @@ interface Reply {
 }
 
 /** Joins a streamed reply back together. */
-async function collect(stream: AsyncIterable<ChatCompletionChunk>): Promise<Reply> {
-  const reply: Reply = { answered: false, content: "", refusal: "", finishReason: null, model: "" };
+async function collect(stream: AsyncIterable<ChatCompletionChunk>, effort: Effort | null): Promise<Reply> {
+  const reply: Reply = { effort, content: "", refusal: "", finishReason: null, model: "" };
   for await (const chunk of stream) {
     reply.model ||= chunk.model;
     if (chunk.usage) reply.usage = chunk.usage;
     const choice = chunk.choices[0];
     if (!choice) continue;
-    reply.answered = true;
     reply.content += choice.delta?.content ?? "";
     reply.refusal += choice.delta?.refusal ?? "";
     if (choice.finish_reason) reply.finishReason = choice.finish_reason;
@@ -217,11 +219,10 @@ function lowerEffort(a: Effort, b: Effort): Effort {
 }
 
 function toAiError(e: unknown, provider: string): unknown {
-  if (e instanceof AiError) return e;
-  if (e instanceof OpenAI.APIConnectionError) return new AiError(`${provider} API unreachable: ${e.message}`, "api", true);
-  if (e instanceof OpenAI.APIError) {
-    const retryable = e instanceof OpenAI.RateLimitError || e instanceof OpenAI.InternalServerError;
-    return new AiError(`${provider} API error ${e.status ?? ""}: ${e.message}`, "api", retryable, e.status);
+  // Node's fetch can report a lost socket during streaming as a raw TypeError.
+  if (e instanceof OpenAI.APIConnectionError || (e instanceof TypeError && /^(terminated|fetch failed)$/i.test(e.message))) {
+    return new AiError(`${provider} API unreachable`, "api", true);
   }
+  if (e instanceof OpenAI.APIError) return AiError.fromApi(provider, e);
   return e;
 }

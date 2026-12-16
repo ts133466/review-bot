@@ -22,6 +22,24 @@ const text = opt(z.string());
 const url = opt(z.string().url());
 const structuredMode = opt(z.enum(STRUCTURED_MODES));
 const onOff = opt(z.enum(["on", "off"]));
+const modelName = z.string().trim().min(1);
+const positive = z.coerce.number().int().positive();
+
+// Operator-owned destinations only. Repository YAML can further restrict this list.
+const fallbacks = z.array(z.strictObject({
+  provider: z.enum(PROVIDER_NAMES),
+  model: modelName,
+  simple_model: modelName.optional(),
+  standard_model: modelName.optional(),
+  deep_model: modelName.optional(),
+  api_key_env: z.string().regex(/^[A-Za-z_][A-Za-z_0-9]*$/).optional(),
+  base_url: z.url({ protocol: /^https?$/ }).optional(),
+  structured_output: z.enum(STRUCTURED_MODES).optional(),
+  reasoning_effort: z.boolean().optional(),
+  projects: z.array(z.number().int().positive()).min(1).optional(),
+  max_diff_chars: z.number().int().positive().optional(),
+  max_output_tokens: z.number().int().positive().optional(),
+})).max(5);
 
 /** REVIEW_/E2E_/CHANGELOG_ PROVIDER, MODEL, API_KEY, BASE_URL, STRUCTURED_OUTPUT and REASONING_EFFORT. */
 const taskSettings = <P extends "REVIEW" | "E2E" | "CHANGELOG">(p: P) =>
@@ -48,6 +66,11 @@ const EnvSchema = z.object({
   /** Secret you type into the webhook's "Secret token" field in GitLab. */
   GITLAB_WEBHOOK_SECRET: z.string().min(16, "use at least 16 random characters"),
 
+  /** Host restrictions apply even to manual commands and jobs queued before a restart. */
+  BOT_REVIEW_ONLY: z.stringbool().default(false),
+  BOT_ALLOWED_PROJECTS: z.string().transform(s => s.split(",").map(id => id.trim()))
+    .pipe(z.array(z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive()))).optional(),
+
   /** Projects (numeric id or full path like group/app) the poller watches. Empty = poller off. */
   POLL_PROJECTS: csv,
   POLL_INTERVAL_SECONDS: z.coerce.number().int().min(15).default(60),
@@ -55,7 +78,7 @@ const EnvSchema = z.object({
   POLL_BACKFILL: bool(false),
 
   // --- AI provider (see src/ai/index.ts) ---
-  /** Default provider for every task: anthropic, openai, xai, gemini, openrouter, ollama, openai-compatible. */
+  /** Default provider for every task. See ai/presets.ts for provider names. */
   AI_PROVIDER: z.preprocess((v) => (v === "" ? undefined : v), z.enum(PROVIDER_NAMES).default("anthropic")),
   /** Default model. Optional for anthropic (claude-opus-5-5); required for the others. */
   AI_MODEL: opt(z.string()),
@@ -78,12 +101,38 @@ const EnvSchema = z.object({
   ...taskSettings("CHANGELOG"),
 
   REVIEW_EFFORT: effort("high"),
+  REVIEW_ADAPTIVE: z.stringbool().default(true),
+  REVIEW_SIMPLE_MODEL: opt(modelName),
+  REVIEW_STANDARD_MODEL: opt(modelName),
+  REVIEW_DEEP_MODEL: opt(modelName),
+  REVIEW_SIMPLE_EFFORT: effort("low"),
+  REVIEW_STANDARD_EFFORT: effort("medium"),
+  REVIEW_DEEP_EFFORT: opt(z.enum(EFFORTS)),
+  REVIEW_SENSITIVE_PATHS: csv,
+  REVIEW_DEEP_LINES: positive.default(500),
+  REVIEW_DEEP_FILES: positive.default(15),
+  REVIEW_FALLBACKS: z.string().optional().transform((value, ctx) => {
+    if (!value?.trim()) return [];
+    try {
+      const parsed = fallbacks.safeParse(JSON.parse(value));
+      if (parsed.success) return parsed.data;
+      ctx.addIssue({ code: "custom", message: `Invalid backup configuration at ${parsed.error.issues[0]?.path.join(".") || "root"}` });
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Expected a JSON array of provider configurations" });
+    }
+    return z.NEVER;
+  }),
+  REVIEW_ATTEMPT_TIMEOUT_MS: positive.max(3_600_000).default(120_000),
+  REVIEW_TOTAL_TIMEOUT_MS: positive.max(3_600_000).default(300_000),
+  REVIEW_COOLDOWN_MS: z.coerce.number().int().min(0).max(3_600_000).default(30_000),
+  REVIEW_MAX_REQUESTS: positive.max(100).default(6),
+  REVIEW_MAX_OUTPUT_TOKENS: positive.default(8192),
   /** Review draft MRs too (default: wait until marked ready). */
   REVIEW_DRAFTS: bool(false),
   /** Rough cap on diff characters sent to the AI per MR; files past this are listed as "not reviewed". */
-  REVIEW_MAX_DIFF_CHARS: z.coerce.number().int().default(400_000),
+  REVIEW_MAX_DIFF_CHARS: positive.default(400_000),
   /** Max inline comments per review run. */
-  REVIEW_MAX_COMMENTS: z.coerce.number().int().default(20),
+  REVIEW_MAX_COMMENTS: z.coerce.number().int().nonnegative().default(20),
 
   /** Effort for explaining e2e failures. */
   E2E_EFFORT: effort("high"),

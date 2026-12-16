@@ -159,6 +159,8 @@ export async function runChangelogEdit(job: Job, deps: BotDeps): Promise<string 
   const { args = "", requestedBy } = parsePayload<{ args: string; requestedBy: string }>(job.payload);
   const mr = await gitlab.getMergeRequest(job.project_id, job.mr_iid);
   const { config: repo } = await loadRepoConfig(gitlab, mr.project_id, mr.target_branch);
+  if (!repo.post_merge.enabled) return "post_merge disabled in .gitlab-bot.yml";
+  if (!repo.post_merge.changelog) return "post_merge.changelog disabled in .gitlab-bot.yml";
   const who = requestedBy ? `@${requestedBy} ` : "";
 
   if (!args) {
@@ -257,6 +259,7 @@ export async function runReleaseNotes(job: Job, deps: BotDeps): Promise<string |
     m.releasedIn = tag;
     saveMerged(db, m);
     const { config: mrRepo } = await loadRepoConfig(gitlab, mr.project_id, m.targetBranch);
+    if (!mrRepo.post_merge.enabled) continue;
     await postNote(deps, m, mrRepo).catch((e) => log.warn({ err: e, mr: mr.iid }, "could not update post-merge note"));
   }
   log.info({ project: job.project_id, tag, previous: previous?.name, mrs: items.length }, "release notes published");

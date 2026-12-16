@@ -12,11 +12,15 @@ export interface MergeRequestHook {
     iid: number;
     action?: string; // open | reopen | update | close | merge | approved | ...
     oldrev?: string; // present only when the update pushed new commits
+    target_branch?: string;
     draft?: boolean;
     state?: string;
     last_commit?: { id: string };
   };
-  changes?: { draft?: { previous: boolean; current: boolean } };
+  changes?: {
+    draft?: { previous: boolean; current: boolean };
+    target_branch?: { previous: string; current: string };
+  };
 }
 
 export interface NoteHook {
@@ -124,11 +128,19 @@ export function routeHook(hook: Hook, opts: RouteOptions): RouteResult {
 
     const becameReady = h.changes?.draft?.previous === true && h.changes.draft.current === false;
     const newCommits = a.action === "update" && !!a.oldrev;
-    const wanted = a.action === "open" || a.action === "reopen" || newCommits || becameReady;
+    const target = h.changes?.target_branch;
+    const retargeted = a.action === "update" && target && target.previous !== target.current;
+    const wanted = a.action === "open" || a.action === "reopen" || newCommits || becameReady || retargeted;
     if (!wanted) return { ignored: `merge_request action '${a.action}' needs no review` };
     if (a.draft && !opts.reviewDrafts) return { ignored: "draft MR (REVIEW_DRAFTS=false)" };
 
-    return { jobs: [{ kind: "review", projectId: h.project.id, mrIid: a.iid, headSha: sha }] };
+    return {
+      jobs: [{
+        kind: "review", projectId: h.project.id, mrIid: a.iid, headSha: sha,
+        targetBranch: a.target_branch ?? target?.current,
+        previousTargetBranch: retargeted ? target.previous : undefined,
+      }],
+    };
   }
 
   if (hook.object_kind === "note") {

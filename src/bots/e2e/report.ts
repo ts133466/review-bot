@@ -23,7 +23,6 @@ export interface ReportInput {
   passedAfterRetry: Outcome[];
   botUsername: string;
   model?: string;
-  configWarning?: string;
 }
 
 const cell = (s: string, max = 120) => {
@@ -120,7 +119,6 @@ export function renderE2eReport(r: ReportInput): string {
         .join(", ")}`,
     );
   }
-  if (r.configWarning) parts.push(`⚠️ ${r.configWarning}`);
 
   const footer = [`Comment \`@${r.botUsername} retest\` to rerun the e2e jobs.`];
   if (r.triage) footer.push(`Causes are estimated by ${r.model ?? "AI"} from errors, logs and test history; check before acting.`);

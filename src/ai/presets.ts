@@ -7,7 +7,7 @@ import type { StructuredMode } from "./openaiCompatible.js";
 
 export interface ProviderPreset {
   label: string;
-  adapter: "anthropic" | "openai-compatible";
+  adapter: "anthropic" | "openai-compatible" | "cli" | "cursor";
   /** API endpoint. Omitted = the SDK's default (Anthropic, OpenAI). */
   baseURL?: string;
   /** Environment variables to read the API key from, first match wins (AI_API_KEY is checked first). */
@@ -23,6 +23,30 @@ export interface ProviderPreset {
 }
 
 export const PRESETS = {
+  codex: {
+    label: "Codex CLI (ChatGPT login)",
+    adapter: "cli",
+    apiKeyEnv: [],
+    apiKeyRequired: false,
+    defaultModel: "default",
+    exampleModel: "default",
+  },
+  "claude-code": {
+    label: "Claude Code CLI",
+    adapter: "cli",
+    apiKeyEnv: [],
+    apiKeyRequired: false,
+    defaultModel: "sonnet",
+    exampleModel: "sonnet",
+  },
+  cursor: {
+    label: "Cursor Agent SDK",
+    adapter: "cursor",
+    apiKeyEnv: ["CURSOR_API_KEY"],
+    apiKeyRequired: true,
+    defaultModel: "composer-2",
+    exampleModel: "composer-2",
+  },
   anthropic: {
     label: "Anthropic Claude",
     adapter: "anthropic",

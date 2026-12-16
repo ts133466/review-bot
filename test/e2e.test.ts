@@ -116,11 +116,11 @@ it("reviews an MR end to end from a webhook", async () => {
   for (let i = 0; i < 50 && posted.notes.length === 0; i++) await sleep(100);
   await worker.stop();
 
-  // Claude request: right model, fallbacks on, structured output, lock file left out, MR text fenced as untrusted.
+  // Reviews must not opt into Claude's server-side fallback after a refusal.
   const req = claudeRequests[0];
   expect(req.body.model).toBe("claude-opus-5-5");
-  expect(req.body.fallbacks).toBe("default");
-  expect(req.headers["anthropic-beta"]).toContain("server-side-fallback-2026-07-01");
+  expect(req.body.fallbacks).toBeUndefined();
+  expect(req.headers["anthropic-beta"] ?? "").not.toContain("server-side-fallback-2026-07-01");
   expect(req.body.output_config.format.type).toBe("json_schema");
   const prompt = req.body.messages[0].content as string;
   expect(prompt).toContain("     3 +   return t - discount;");

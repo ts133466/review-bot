@@ -28,7 +28,7 @@ async function main() {
     throw new Error(`Cannot reach GitLab at ${config.GITLAB_URL}: ${cause?.message ?? (e as Error).message}${code ? ` (${code})` : ""}.${hint}`);
   });
 
-  const queue = new Queue(db);
+  const queue = new Queue(db, config);
   const app = buildServer({
     db,
     queue,
@@ -39,13 +39,19 @@ async function main() {
   });
   const log = app.log;
   log.info({ gitlab: config.GITLAB_URL, bot: me.username }, "connected to GitLab");
+  log.info({ reviewOnly: config.BOT_REVIEW_ONLY, projects: config.BOT_ALLOWED_PROJECTS ?? "all" }, "host policy");
 
   const ai = createAiClients(config, process.env, (message) => log.warn(message));
-  for (const task of TASKS) {
+  const enabledTasks = config.BOT_REVIEW_ONLY ? ["review"] as const : TASKS;
+  for (const task of enabledTasks) {
     const { provider, model } = aiSetup.specs[task];
     log.info({ task, provider, model, modelFrom: aiSetup.modelSource[task] }, `AI for ${task}: ${provider} ${model}`);
   }
-  for (const warning of startupWarnings(aiSetup.specs)) log.warn(warning);
+  for (const warning of startupWarnings(aiSetup.specs, enabledTasks)) log.warn(warning);
+  for (const [profile, routes] of Object.entries(ai.reviewRoutes ?? {})) {
+    const destinations = routes.map(({ client, projects }) => ({ provider: client.provider, model: client.model, projects }));
+    log.info({ profile, destinations }, "review routing order");
+  }
 
   const recovered = queue.recoverStuck();
   if (recovered) log.warn({ recovered }, "re-queued jobs interrupted by a restart");

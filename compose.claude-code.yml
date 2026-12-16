@@ -1,0 +1,21 @@
+services:
+  gitlab-bots:
+    depends_on:
+      claude-code:
+        condition: service_healthy
+    volumes:
+      - claude-socket:/run/providers/claude-code:ro
+  claude-code:
+    image: review-bot-claude-code:local
+    build:
+      context: ./scripts/agents
+      args:
+        PROVIDER: claude-code
+    init: true
+    restart: unless-stopped
+    env_file: .env.claude-code
+    volumes:
+      - claude-socket:/run/provider
+
+volumes:
+  claude-socket:

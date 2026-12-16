@@ -235,20 +235,46 @@ beforeEach(() => {
 
 const provider = (over: Partial<ConstructorParameters<typeof OpenAiCompatibleProvider>[0]> = {}) =>
   new OpenAiCompatibleProvider({ provider: "openai", model: "gpt-test", apiKey: "k", baseURL: url, structuredOutput: "json_schema", reasoningEffort: true, maxRetries: 0, ...over });
+const question = { system: "SYS", prompt: "PROMPT", schema: Schema, schemaName: "t", effort: "high" as const };
 const ask = (p: OpenAiCompatibleProvider, effort: "high" | "max" = "high") =>
-  p.generate({ system: "SYS", prompt: "PROMPT", schema: Schema, schemaName: "t", effort });
+  p.generate({ ...question, effort });
 
 describe("OpenAI-compatible adapter", () => {
   it("streams a strict json_schema request with reasoning effort, and validates the reply", async () => {
     script = [completion(JSON.stringify(good))];
-    const res = await ask(provider());
-    expect(res).toEqual({ data: good, model: "served-model", usage: { input: 10, output: 5 } });
+    const res = await provider().generate({ ...question, maxOutputTokens: 8192 });
+    expect(res).toEqual({ data: good, model: "served-model", effectiveEffort: "high", usage: { input: 10, output: 5 } });
     const r = requests[0];
+    expect(r.max_completion_tokens).toBe(8192);
+    expect(r.max_tokens).toBeUndefined();
     expect(r.messages).toEqual([{ role: "system", content: "SYS" }, { role: "user", content: "PROMPT" }]);
     expect(r.response_format.json_schema).toMatchObject({ name: "t", strict: true, schema: { additionalProperties: false } });
     expect(r.reasoning_effort).toBe("high");
     expect(r.stream).toBe(true);
     expect(r.stream_options).toEqual({ include_usage: true });
+  });
+
+  it("limits output with max_tokens on compatible endpoints", async () => {
+    script = [completion(JSON.stringify(good))];
+    const res = await provider({ provider: "ollama", reasoningEffort: false }).generate({ ...question, maxOutputTokens: 2048 });
+    expect(requests[0].max_tokens).toBe(2048);
+    expect(requests[0].max_completion_tokens).toBeUndefined();
+    expect(res.effectiveEffort).toBeNull();
+  });
+
+  it("applies the request budget to both option changes and corrective retries", async () => {
+    const exhausted = new Error("budget exhausted");
+    let calls = 0;
+    script = [apiError(400, "Unsupported stream_options"), completion("bad JSON"), completion(JSON.stringify(good))];
+    await expect(provider().generate({
+      ...question,
+      beforeRequest() {
+        if (++calls === 3) throw exhausted;
+      },
+    })).rejects.toBe(exhausted);
+    expect(calls).toBe(3);
+    expect(requests).toHaveLength(2);
+    expect(requests[1].stream_options).toBeUndefined();
   });
 
   it("stops asking for streamed token use if the server rejects stream_options", async () => {
@@ -300,7 +326,7 @@ describe("OpenAI-compatible adapter", () => {
       completion(JSON.stringify(good)),
       completion(JSON.stringify(good)),
     ];
-    await ask(p, "max");
+    expect((await ask(p, "max")).effectiveEffort).toBe("high");
     expect(requests.map((r) => r.reasoning_effort)).toEqual(["max", "xhigh", "high"]);
     expect(p.reasoningEffortCap).toBe("high");
     await ask(p, "max"); // remembered
@@ -322,8 +348,8 @@ describe("OpenAI-compatible adapter", () => {
   it("drops reasoning_effort for models that reject it", async () => {
     const p = provider();
     script = [apiError(400, "Unrecognized request argument: reasoning_effort"), completion(JSON.stringify(good)), completion(JSON.stringify(good))];
-    await ask(p);
-    await ask(p);
+    expect((await ask(p)).effectiveEffort).toBeNull();
+    expect((await ask(p)).effectiveEffort).toBeNull();
     expect(requests[0].reasoning_effort).toBe("high");
     expect(requests[1].reasoning_effort).toBeUndefined();
     expect(requests[2].reasoning_effort).toBeUndefined();
