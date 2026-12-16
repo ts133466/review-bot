@@ -27,6 +27,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.get("/healthz", async () => ({ ok: true }));
 
+  // An enqueue failure must also roll back the receipt, or a GitLab retry
+  // would be acknowledged as a duplicate even though the work was lost.
+  const receive = deps.db.transaction((uuid: string | undefined, hook: Hook) => {
+    if (uuid) {
+      const fresh = deps.db.prepare("INSERT OR IGNORE INTO webhook_deliveries (event_uuid) VALUES (?)").run(uuid);
+      if (fresh.changes === 0) return { status: "duplicate delivery" };
+    }
+    const result = routeHook(hook, { botUsername: deps.botUsername, reviewDrafts: deps.reviewDrafts });
+    if ("ignored" in result) return { status: "ignored", reason: result.ignored };
+    if (!result.jobs.some(job => deps.queue.allows(job))) return { status: "ignored", reason: "blocked by host policy" };
+    const queued = result.jobs.map((job) => deps.queue.enqueue(job));
+    return { status: queued.some(Boolean) ? "queued" : "already queued", jobs: result.jobs.map((j) => j.kind), queued };
+  });
+
   /**
    * GitLab expects a fast 2xx; slow or failing endpoints get auto-disabled.
    * So: check, record, queue, return. The worker does the real work.
@@ -38,19 +52,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     const uuid = req.headers["x-gitlab-event-uuid"];
-    if (typeof uuid === "string" && uuid) {
-      const fresh = deps.db.prepare(`INSERT OR IGNORE INTO webhook_deliveries (event_uuid) VALUES (?)`).run(uuid);
-      if (fresh.changes === 0) return { status: "duplicate delivery" };
+    const result = receive(typeof uuid === "string" ? uuid : undefined, req.body as Hook);
+    if (result.reason !== undefined) {
+      req.log.debug({ reason: result.reason }, "webhook ignored");
+      return { status: result.status, reason: result.reason };
     }
-
-    const result = routeHook(req.body as Hook, { botUsername: deps.botUsername, reviewDrafts: deps.reviewDrafts });
-    if ("ignored" in result) {
-      req.log.debug({ reason: result.ignored }, "webhook ignored");
-      return { status: "ignored", reason: result.ignored };
-    }
-    const queued = result.jobs.map((job) => deps.queue.enqueue(job));
-    req.log.info({ jobs: result.jobs.map((j) => j.kind), queued }, "webhook handled");
-    return { status: queued.some(Boolean) ? "queued" : "already queued" };
+    if (result.jobs) req.log.info({ jobs: result.jobs, queued: result.queued }, "webhook handled");
+    return { status: result.status };
   });
 
   return app;

@@ -30,10 +30,12 @@ export async function upsertBotNote(
   botUsername: string,
   marker: string,
   body: string,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
   const full = body.includes(marker) ? body : `${marker}\n${body}`;
   const notes = await gitlab.listNotes(mr.project_id, mr.iid);
   const existing = notes.find((n) => n.author.username === botUsername && n.body.includes(marker));
+  await beforeWrite?.();
   if (existing) await gitlab.updateNote(mr.project_id, mr.iid, existing.id, full);
   else await gitlab.createNote(mr.project_id, mr.iid, full);
 }

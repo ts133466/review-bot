@@ -1,7 +1,8 @@
-node_modules
-dist
-data
-.env
-*.db
-test
-.git
+# Only send the build inputs. Keep .env, certificates and SQLite backups out.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src/
+!src/**

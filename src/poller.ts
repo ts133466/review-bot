@@ -3,7 +3,7 @@
  *
  * Use it when GitLab can't reach the VM (webhooks to internal addresses are blocked
  * until an admin allows them), or alongside webhooks as a safety net for missed
- * deliveries. Jobs are de-duplicated, so running both never reviews a commit twice.
+ * deliveries. Both sources share the same automatic review queue.
  */
 import type { FastifyBaseLogger } from "fastify";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,13 +11,13 @@ import type { Config } from "./config.js";
 import type { DB } from "./db.js";
 import { commandJob, parseCommandWithArgs, pipelineJobs } from "./gitlab/events.js";
 import type { GitLabClient, MergeRequest } from "./gitlab/client.js";
-import type { Queue } from "./queue.js";
+import { allowsJob, type Queue } from "./queue.js";
 
 /** Re-read a little before the cursor so MRs updated during the last poll aren't missed. */
 const OVERLAP_MS = 2 * 60_000;
 
 export class Poller {
-  private running = false;
+  private controller?: AbortController;
   private done?: Promise<void>;
   private projects = new Map<string, { id: number; defaultBranch: string }>();
 
@@ -31,30 +31,39 @@ export class Poller {
   ) {}
 
   start(): void {
-    if (this.config.POLL_PROJECTS.length === 0) return;
-    this.running = true;
+    if (this.config.POLL_PROJECTS.length === 0 || this.controller) return;
+    this.controller = new AbortController();
+    const { signal } = this.controller;
     this.log.info({ projects: this.config.POLL_PROJECTS }, "poller started");
     this.done = (async () => {
-      while (this.running) {
+      while (!signal.aborted) {
         for (const key of this.config.POLL_PROJECTS) {
-          if (!this.running) break;
+          if (signal.aborted) break;
           await this.pollProject(key).catch((err) => this.log.error({ err, project: key }, "poll failed"));
         }
-        await sleep(this.config.POLL_INTERVAL_SECONDS * 1000);
+        if (signal.aborted) break;
+        await sleep(this.config.POLL_INTERVAL_SECONDS * 1000, undefined, { signal }).catch((err) => {
+          if (!signal.aborted) throw err;
+        });
       }
     })();
   }
 
   async stop(): Promise<void> {
-    this.running = false;
+    this.controller?.abort();
     await this.done;
+    this.controller = undefined;
   }
 
   async pollProject(key: string): Promise<void> {
     let project = this.projects.get(key);
     if (!project) {
       const id = await this.gitlab.getProjectId(/^\d+$/.test(key) ? Number(key) : key);
-      project = { id, defaultBranch: (await this.gitlab.getProject(id)).default_branch };
+      if (!allowsJob(this.config, id, "review")) {
+        this.log.warn({ project: id }, "polling blocked by host policy");
+        return;
+      }
+      project = { id, defaultBranch: this.config.BOT_REVIEW_ONLY ? "" : (await this.gitlab.getProject(id)).default_branch };
       this.projects.set(key, project);
     }
     const projectId = project.id;
@@ -70,7 +79,7 @@ export class Poller {
     }
 
     // Merged MRs: post-merge work, and comment commands ("@bot changelog ...") on them.
-    if (since) {
+    if (since && !this.config.BOT_REVIEW_ONLY) {
       for (const mr of await this.gitlab.listMergedMergeRequests(projectId, null, since.toISOString())) {
         if (mr.merged_at && new Date(mr.merged_at) >= since) {
           this.queue.enqueue({ kind: "postmerge_mr", projectId, mrIid: mr.iid });
@@ -80,6 +89,7 @@ export class Poller {
     }
 
     this.saveCursor(key, startedAt);
+    if (this.config.BOT_REVIEW_ONLY) return;
     await this.pollPipelines(key, projectId, project.defaultBranch);
     await this.pollTags(projectId);
   }
@@ -115,7 +125,9 @@ export class Poller {
         const result = pipelineJobs(projectId, defaultBranch, {
           id: p.id, ref: p.ref, sha: p.sha, status: p.status, finishedAt, manualKey: p.updated_at,
         });
-        if ("jobs" in result) for (const job of result.jobs) this.queue.enqueue(job);
+        if ("jobs" in result) this.db.transaction(() => {
+          for (const job of result.jobs) this.queue.enqueue(job);
+        })();
       }
     }
     this.saveCursor(cursorKey, startedAt);
@@ -133,36 +145,44 @@ export class Poller {
       `INSERT INTO poll_tags (project_id, name, commit_id) VALUES (?, ?, ?)
        ON CONFLICT(project_id, name) DO UPDATE SET commit_id = excluded.commit_id`,
     );
-    for (const t of await this.gitlab.listTags(projectId)) {
-      if (!firstRun && known.get(t.name) !== t.commit.id) {
-        this.queue.enqueue({ kind: "release_notes", projectId, mrIid: 0, headSha: t.commit.id, dedupeSuffix: t.name, payload: { tag: t.name } });
+    const tags = await this.gitlab.listTags(projectId);
+    this.db.transaction(() => {
+      for (const t of tags) {
+        if (!firstRun && known.get(t.name) !== t.commit.id) {
+          this.queue.enqueue({ kind: "release_notes", projectId, mrIid: 0, headSha: t.commit.id, dedupeSuffix: t.name, payload: { tag: t.name } });
+        }
+        save.run(projectId, t.name, t.commit.id);
       }
-      save.run(projectId, t.name, t.commit.id);
-    }
-    this.saveCursor(`tags:${projectId}`, new Date());
+      this.saveCursor(`tags:${projectId}`, new Date());
+    })();
   }
 
   private async checkMergeRequest(mr: MergeRequest, baselineOnly: boolean, since?: Date): Promise<void> {
     const reviewable = !mr.draft || this.config.REVIEW_DRAFTS;
     // Draft flag is part of the state, so "marked as ready" counts as a change.
     const state = `${mr.sha}${reviewable ? "" : ":draft"}`;
-    const prev = this.db
-      .prepare(`SELECT head_sha FROM poll_state WHERE project_id = ? AND mr_iid = ?`)
-      .get(mr.project_id, mr.iid) as { head_sha: string } | undefined;
+    const queued = this.db.transaction(() => {
+      const prev = this.db
+        .prepare(`SELECT head_sha, target_branch FROM poll_state WHERE project_id = ? AND mr_iid = ?`)
+        .get(mr.project_id, mr.iid) as { head_sha: string; target_branch: string | null } | undefined;
 
-    this.db
-      .prepare(`INSERT INTO poll_state (project_id, mr_iid, head_sha) VALUES (?, ?, ?)
-                ON CONFLICT(project_id, mr_iid) DO UPDATE SET head_sha = excluded.head_sha`)
-      .run(mr.project_id, mr.iid, state);
+      this.db
+        .prepare(`INSERT INTO poll_state (project_id, mr_iid, head_sha, target_branch) VALUES (?, ?, ?, ?)
+                  ON CONFLICT(project_id, mr_iid) DO UPDATE SET head_sha = excluded.head_sha, target_branch = excluded.target_branch`)
+        .run(mr.project_id, mr.iid, state, mr.target_branch);
 
-    if (baselineOnly) return;
-
-    if (prev?.head_sha !== state && reviewable) {
-      if (this.queue.enqueue({ kind: "review", projectId: mr.project_id, mrIid: mr.iid, headSha: mr.sha })) {
-        this.log.info({ project: mr.project_id, mr: mr.iid, sha: mr.sha }, "poller queued review");
-      }
-    }
-    if (since) await this.scanCommands(mr, since);
+      if (baselineOnly || !reviewable) return false;
+      // Closed MRs disappear from the open list. On a same-SHA reopen we
+      // can still resume an earlier skipped job, without backfilling old MRs.
+      const retargeted = !!prev?.target_branch && prev.target_branch !== mr.target_branch;
+      return this.queue.enqueue({
+        kind: "review", projectId: mr.project_id, mrIid: mr.iid, headSha: mr.sha,
+        targetBranch: mr.target_branch, previousTargetBranch: prev?.target_branch ?? undefined,
+        resumeOnly: prev?.head_sha === state && !retargeted,
+      });
+    })();
+    if (queued) this.log.info({ project: mr.project_id, mr: mr.iid, sha: mr.sha }, "poller queued review");
+    if (!baselineOnly && since) await this.scanCommands(mr, since);
   }
 
   /** Comment commands ("@bot review", "@bot retest", "@bot changelog ..."), only in comments newer than the last poll. */

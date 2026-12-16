@@ -1,0 +1,24 @@
+services:
+  gitlab-bots:
+    depends_on:
+      codex:
+        condition: service_healthy
+    volumes:
+      - codex-socket:/run/providers/codex:ro
+  codex:
+    image: review-bot-codex:local
+    build:
+      context: ./scripts/agents
+      args:
+        PROVIDER: codex
+    init: true
+    restart: unless-stopped
+    environment:
+      CODEX_HOME: /home/node/.codex
+    volumes:
+      - codex-home:/home/node/.codex
+      - codex-socket:/run/provider
+
+volumes:
+  codex-home:
+  codex-socket:

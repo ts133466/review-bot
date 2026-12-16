@@ -1,11 +1,17 @@
 # gitlab-bots
 
-Self-hosted bots for an on-premise GitLab (Free edition works). Runs as one Docker container on a Linux VM.
+Self-hosted bots for an on-premise GitLab (Free edition works). Runs on Docker with optional isolated CLI containers.
 
-**Bot 1 — AI merge request review.** When an MR is opened, gets new commits, or is marked ready, the bot reads the diff, asks an AI model (Claude by default, or ChatGPT, Grok, Gemini, a local model…) to review it, and posts:
+For a local trial on a Mac with Colima, run `bash scripts/colima.sh up`. The [Colima quickstart](docs/colima.md) covers ChatGPT sign-in through Codex, optional Claude Code and Cursor backups, one-project polling and diagnostics.
+
+**Bot 1 — AI merge request review.** When an MR is opened, gets new commits, is retargeted or is marked ready, the bot reads the diff, asks an AI model (Claude by default, or ChatGPT, Grok, Gemini, a local model…) to review it, and posts:
 
 - inline comments on the exact lines, with one-click GitLab suggestions for one-line fixes
 - one summary comment (risk level, what the MR does, files not reviewed), updated in place on every re-review
+
+Review [model selection, fallback and cost limits](docs/review-routing.md) before enabling additional destinations.
+
+For a review-only deployment, set `BOT_REVIEW_ONLY=true` in the host's `.env`. Limit all jobs to specific numeric project IDs with `BOT_ALLOWED_PROJECTS=7,12`. These host restrictions cover webhooks, polling, manual commands and jobs recovered on restart.
 
 **Bot 2 — E2E test bot.** Your GitLab CI runners keep running the tests; the bot watches the pipelines. When an MR pipeline with e2e jobs (Playwright, Selenium…) finishes, the bot posts one results comment, updated in place on every run:
 
@@ -28,7 +34,7 @@ When a tag is pushed, the bot can create or update the **GitLab Release** with n
 
 | Command | Does |
 |---|---|
-| `review` | runs the AI review again |
+| `review` | runs the AI review again if the repository allows reviews |
 | `retest` (or `e2e`) | reruns the e2e jobs: failed ones if any, otherwise all of them. Starts manual e2e jobs, or a new MR pipeline if the latest commit has none. |
 | `changelog <text>` | sets the MR's release-note entry. Prefix a section to move it: `changelog fix: Empty carts no longer crash.` Sections: `feature`, `fix`, `improvement`, `performance`, `security`, `docs`, `internal`. |
 | `changelog skip` | leaves the MR out of release notes |
@@ -78,16 +84,16 @@ Every event goes through the same steps:
 
 1. **Receive.** GitLab sends a webhook, or the poller finds the change through the API. Either way works, and both can run at once.
 2. **Check.** The webhook endpoint checks the secret token and ignores a delivery it has already seen. It answers GitLab immediately, because GitLab disables webhooks that are slow or keep failing.
-3. **Queue.** The event becomes a job in SQLite. Each job has a key (for example, "review MR 12 at commit `a1b2c3`"), so the same work is never queued twice, even when the webhook and the poller both see it.
-4. **Work.** A worker takes the job. The bot first reads the current state from GitLab, so it never acts on an outdated event: a review is skipped if newer commits arrived in the meantime.
-5. **Retry.** If GitLab or the AI provider has a temporary problem, the job is retried after 1 and then 4 minutes. If it still fails, the bot says so on the MR. Jobs interrupted by a restart start again.
+3. **Queue.** SQLite commits webhook receipts and jobs together. The poller also saves MR state and queues the corresponding review in one transaction. Automatic reviews deduplicate by project, MR and source revision, with a new job on retargeting.
+4. **Work.** Workers serialize reviews for one MR. The bot checks eligibility, SHA, target and diff refs before generation and immediately before each GitLab write. A newer head supersedes an older review.
+5. **Retry.** An unavailable diff is retried after 10 and 40 seconds. Temporary service failures use one- and four-minute delays, extended for provider cooldowns. Each job gets up to three attempts. A saved review allows a failed GitLab publication to resume without repeating generation for unchanged inputs. Interrupted jobs return to the queue on startup.
 
 Which event starts which job:
 
 | GitLab event | Job | Bot |
 |---|---|---|
-| MR opened, reopened, new commits pushed, or marked ready | `review` | Review |
-| Comment `@bot review` | `review` (always runs) | Review |
+| MR opened, reopened, retargeted, new commits pushed, or marked ready | `review` | Review |
+| Comment `@bot review` | `review` (when enabled) | Review |
 | MR pipeline finished | `e2e_report` | E2E |
 | MR pipeline waiting on manual e2e jobs | `e2e_play` (if `run_manual_jobs` is on) | E2E |
 | Comment `@bot retest` | `e2e_run` | E2E |
@@ -148,7 +154,8 @@ flowchart TD
   B -- no --> S["Skip"]
   B -- yes --> C["Read .gitlab-bot.yml<br/>from the target branch"]
   C --> D["Get the diff and drop lock files,<br/>build output and ignored paths"]
-  D --> E["Number every line and send it to the AI<br/>with the team's conventions"]
+  D --> P["Plan profile and order sensitive paths first"]
+  P --> E["Send numbered diff to an approved model<br/>within the review budget"]
   E --> F["The AI returns a summary, a risk level,<br/>and findings with file and line"]
   F --> G{"For each finding"}
   G -- "on a line in the diff" --> H["Inline comment,<br/>with a suggestion for one-line fixes"]
@@ -273,9 +280,12 @@ Token settings: role **Developer**, scope **`api`**. Tokens expire (one year at 
 
 ### 2. Deploy on the VM
 
+**Upgrading an existing installation?** Set `BOT_DATA_SOURCE=./data` in the existing `.env` to retain the previous database directory. Fresh installs use a named volume. See the [Ubuntu runbook](docs/ubuntu.md) for backup, migration, TLS and container checks. Run one replica per database.
+
 ```bash
 git clone <this repo> gitlab-bots && cd gitlab-bots
-cp .env.example .env        # fill in GITLAB_URL, GITLAB_TOKEN, GITLAB_WEBHOOK_SECRET and the AI provider's key
+umask 077
+cp -n .env.example .env     # fill in GITLAB_URL, GITLAB_TOKEN, GITLAB_WEBHOOK_SECRET and the AI provider's key
 openssl rand -hex 24        # a good GITLAB_WEBHOOK_SECRET
 docker compose up -d --build
 docker compose logs -f      # look for "connected to GitLab" and one "AI provider" line per task
@@ -335,14 +345,19 @@ Open an MR in a connected project. The review appears in about 1–3 minutes. Th
 
 Optional `.gitlab-bot.yml` on the repo's default branch. See [`.gitlab-bot.example.yml`](.gitlab-bot.example.yml). For review: turn it on or off, choose the lowest severity that gets an inline comment, add paths to ignore, and give team conventions to the reviewer. For e2e: job name patterns, auto-starting manual e2e jobs, turning failure analysis off, and context about your test environment. For post-merge: release-note entries on or off, the audience they're written for, pipeline reports, environments to stop. For release notes: on or off, and which tags (default `v*`). The bot reads it from the MR's **target** branch, so an MR can't change its own review settings.
 
+A missing file uses defaults. Invalid YAML, unknown keys and invalid values stop the affected job before AI processing. Correct the trusted target configuration and request another review. Manual review, retest and changelog commands respect disabled modules. The review provider allowlist applies only to reviews. See the [host and repository controls](docs/review-routing.md#host-policy) to limit other bots.
+
 ## Choosing the AI provider
 
-Claude is the default. To switch, set `AI_PROVIDER`, `AI_MODEL` and that provider's key in `.env`, then restart. No code changes.
+The general Compose setup defaults to the Anthropic API. The [Colima launcher](docs/colima.md) uses Codex with ChatGPT and configures its private login volume and optional backups. For API providers set `AI_PROVIDER`, `AI_MODEL` and the key in the deployment environment and recreate the service.
 
 | `AI_PROVIDER` | Service | Key variable | Example `AI_MODEL` |
 |---|---|---|---|
 | `anthropic` (default) | Anthropic Claude | `ANTHROPIC_API_KEY` | `claude-opus-5-5` (default) |
-| `openai` | OpenAI (ChatGPT models) | `OPENAI_API_KEY` | `gpt-5` |
+| `codex` | Codex CLI | ChatGPT device sign-in in the Codex container | `default` |
+| `claude-code` | Claude Code CLI | `CLAUDE_CODE_OAUTH_TOKEN` in the Claude Code container | `sonnet` |
+| `cursor` | Cursor Agent SDK | `CURSOR_API_KEY` | `composer-2` |
+| `openai` | OpenAI API | `OPENAI_API_KEY` | `gpt-5` |
 | `xai` | xAI Grok | `XAI_API_KEY` | `grok-4` |
 | `gemini` | Google Gemini | `GEMINI_API_KEY` | `gemini-2.5-pro` |
 | `openrouter` | OpenRouter: many providers with one key | `OPENROUTER_API_KEY` | `openai/gpt-5` |
@@ -401,7 +416,7 @@ Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (defaul
 **Adding a provider.**
 
 - If it speaks the OpenAI Chat Completions API, add an entry to [`src/ai/presets.ts`](src/ai/presets.ts) with a name, address, key variable and example model. Nothing else changes.
-- If it has an API of its own, write a class implementing `AiProvider` ([`src/ai/types.ts`](src/ai/types.ts)) next to [`anthropic.ts`](src/ai/anthropic.ts). Add a case for it in `createProvider` ([`src/ai/index.ts`](src/ai/index.ts)). The bots only call `generate({ system, prompt, schema, effort })` and never see which provider answered.
+- If it has an API of its own, write a class implementing `AiProvider` ([`src/ai/types.ts`](src/ai/types.ts)) next to [`anthropic.ts`](src/ai/anthropic.ts). Add a case for it in `createProvider` ([`src/ai/index.ts`](src/ai/index.ts)). Review adapters must propagate the abort signal, invoke `beforeRequest` before each outbound request, respect output and SDK retry limits and report the model and effort used.
 
 ## Settings (`.env`)
 
@@ -409,12 +424,15 @@ Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (defaul
 |---|---|---|
 | `GITLAB_URL`, `GITLAB_TOKEN`, `GITLAB_WEBHOOK_SECRET` | — | required |
 | `AI_PROVIDER` | `anthropic` | see [Choosing the AI provider](#choosing-the-ai-provider) |
-| `AI_MODEL` | `claude-opus-5-5` for `anthropic` | required for the other providers |
+| `AI_MODEL` | `claude-opus-5-5` for `anthropic`, `default` for `codex`, `sonnet` for `claude-code`, `composer-2` for `cursor` | required for other providers |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `AI_API_KEY` | — | the chosen provider's key |
 | `AI_BASE_URL` / `AI_STRUCTURED_OUTPUT` / `AI_REASONING_EFFORT` | from the preset | for `openai-compatible` servers, or to override a preset |
 | `REVIEW_PROVIDER`/`REVIEW_MODEL`, `E2E_PROVIDER`/`E2E_MODEL`, `CHANGELOG_PROVIDER`/`CHANGELOG_MODEL` | `AI_PROVIDER`/`AI_MODEL` | per-task overrides. With `AI_MODEL` unset, Claude tasks fall back to `REVIEW_MODEL` (legacy) |
 | `REVIEW_`/`E2E_`/`CHANGELOG_` + `API_KEY`, `BASE_URL`, `STRUCTURED_OUTPUT`, `REASONING_EFFORT` | the `AI_*` value if the task uses `AI_PROVIDER`, else the preset | key, address and options for one task's provider |
-| `REVIEW_EFFORT` | `high` | `low`…`max`: more effort gives deeper reviews at a higher cost |
+| `REVIEW_ADAPTIVE` | `true` | Select a [review profile](docs/review-routing.md) per MR |
+| `REVIEW_EFFORT` | `high` | Default deep effort and fixed-mode effort |
+| `REVIEW_FALLBACKS` | empty | Ordered [backup destinations](docs/review-routing.md#provider-failover) for reviews |
+| `REVIEW_MAX_REQUESTS` / `REVIEW_MAX_OUTPUT_TOKENS` | `6` / `8192` | Requests per review job and output tokens per request |
 | `REVIEW_DRAFTS` | `false` | also review draft MRs |
 | `REVIEW_MAX_COMMENTS` | `20` | inline comments per run; the rest go in the summary |
 | `REVIEW_MAX_DIFF_CHARS` | `400000` | files beyond this are listed as "not reviewed", never cut off silently |
@@ -428,14 +446,14 @@ Roughly 4 characters make a token, so also lower `REVIEW_MAX_DIFF_CHARS` (defaul
 
 ## Security and data
 
-- **What leaves your network:** for reviews, each MR's title, description and changed diff hunks. For e2e failure analysis, also the failed tests' messages and stack traces and the end of the failed jobs' logs. All of it goes to the AI provider you configured (Anthropic by default), or stays on your network with a self-hosted model. Whole repositories are never sent. Logs can contain secrets or customer data from test environments: make sure CI masks secrets, or set `e2e.explain_failures: false` for a repository. Passing pipelines send nothing. For release-note entries, each merged MR's title, description, labels and diff are sent (turn off with `post_merge.changelog: false`). Release notes themselves are built from stored entries without another call. Get this approved by your security/compliance team first for the provider you pick, and check that provider's data retention and training-use terms. With per-task overrides, data can go to more than one provider.
+- **What leaves your network:** for reviews, each MR's title, description and changed diff hunks. For e2e failure analysis, also the failed tests' messages and stack traces and the end of the failed jobs' logs. Code review data can reach the configured primary and each permitted backup. E2E and changelog have separate provider settings. Whole repositories are never sent. Logs can contain secrets or customer data from test environments: make sure CI masks secrets, or set `e2e.explain_failures: false` for a repository. Passing pipelines send nothing. For release-note entries, each merged MR's title, description, labels and diff are sent (turn off with `post_merge.changelog: false`). Release notes themselves are built from stored entries without another call. Get this approved by your security/compliance team first for the provider you pick, and check that provider's data retention and training-use terms. With per-task overrides, data can go to more than one provider.
 - MR content, test output and logs are treated as untrusted. The model has no tools, so text hidden in them can at most affect the comment wording, never take actions.
 - Give the token the Developer role only. Keep `.env` out of git (it's in `.gitignore`).
 - Since the review is AI-generated, the summary says so and asks people to use their judgment.
 
 ## Cost (rough)
 
-With `claude-opus-5-5` ($4 input / $20 output per million tokens), a typical MR (a few hundred changed lines) costs about **$0.10–0.30** per review. Very large MRs cost more. An e2e failure analysis is usually in the same range, and only runs when something failed. A release-note entry runs at low effort and should cost a few cents per merged MR. Other providers' prices differ; check their pricing pages. Each run logs its provider, model and token use (`"review posted"` and `"e2e failures analysed"` lines).
+With `claude-opus-5-5` ($4 input / $20 output per million tokens), a typical MR (a few hundred changed lines) costs about **$0.10–0.30** per review. Very large MRs cost more. An e2e failure analysis is usually in the same range, and only runs when something failed. A release-note entry runs at low effort and should cost a few cents per merged MR. Other providers' prices differ; check their pricing pages. Usage on the successful response may exclude earlier failed calls. Each run logs its provider, model and reported token use (`"review posted"` and `"e2e failures analysed"` lines).
 
 ## Development
 

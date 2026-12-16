@@ -2,7 +2,10 @@
 # Read from the MR's target branch, so an MR can't change its own review settings.
 review:
   enabled: true
-  # Lowest severity that gets an inline comment: critical | major | minor | nit
+  # Optional. Restricts primary and backup providers for code reviews only.
+  # Keep the list nonempty. It cannot add providers or configure credentials.
+  # allowed_providers: [ollama]
+  # Minimum severity for findings in comments and summary counts
   min_severity: minor
   # Extra paths to skip (lock files, build output and images are skipped already)
   ignore:
@@ -19,7 +22,7 @@ e2e:
   jobs: ["*e2e*", "*playwright*", "*selenium*"]
   # Start e2e jobs defined with `when: manual` automatically on MR pipelines
   run_manual_jobs: false
-  # Ask Claude to explain failures (sends failure messages and job log tails to Anthropic)
+  # Send failure messages and job log tails to the configured E2E provider
   explain_failures: true
   # Context that helps tell real bugs from environment problems
   instructions: |

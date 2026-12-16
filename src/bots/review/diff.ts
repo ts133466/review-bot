@@ -91,7 +91,7 @@ export const DEFAULT_IGNORE = [
 export interface SelectedDiffs {
   files: ParsedFileDiff[];
   /** Files not sent to the model, with the reason. Always reported to the MR so nothing is silently skipped. */
-  skipped: { path: string; reason: string }[];
+  skipped: { path: string; reason: string; excluded?: boolean }[];
 }
 
 export function selectDiffs(diffs: MrDiff[], ignore: string[], maxChars: number): SelectedDiffs {
@@ -102,12 +102,12 @@ export function selectDiffs(diffs: MrDiff[], ignore: string[], maxChars: number)
 
   for (const d of diffs) {
     const path = d.new_path || d.old_path;
-    if (isIgnored(path)) {
-      skipped.push({ path, reason: "ignored by pattern" });
+    if (isIgnored(path) || (d.old_path && isIgnored(d.old_path))) {
+      skipped.push({ path, reason: "ignored by pattern", excluded: true });
       continue;
     }
     if (d.generated_file) {
-      skipped.push({ path, reason: "generated file" });
+      skipped.push({ path, reason: "generated file", excluded: true });
       continue;
     }
     if (d.too_large || d.collapsed || (!d.diff && !d.deleted_file)) {
@@ -119,6 +119,10 @@ export function selectDiffs(diffs: MrDiff[], ignore: string[], maxChars: number)
       continue;
     }
     const parsed = parseFileDiff(d);
+    if (!parsed.annotated) {
+      skipped.push({ path, reason: "no readable diff hunks" });
+      continue;
+    }
     if (parsed.annotated.length > budget) {
       skipped.push({ path, reason: "review size limit reached (REVIEW_MAX_DIFF_CHARS)" });
       continue;

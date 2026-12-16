@@ -44,7 +44,7 @@ export async function runE2eReport(job: Job, deps: BotDeps): Promise<string | un
   const project = await gitlab.getProject(job.project_id);
   const isDefaultBranch = pipeline.ref === project.default_branch;
   const mr = isDefaultBranch ? null : await findMergeRequest(deps, job, pipeline);
-  const { config: repo, warning } = await repoConfigFor(deps, job.project_id, mr?.target_branch ?? project.default_branch);
+  const { config: repo } = await repoConfigFor(deps, job.project_id, mr?.target_branch ?? project.default_branch);
   if (!repo.e2e.enabled) return "e2e disabled in .gitlab-bot.yml";
 
   const jobs = await gitlab.listPipelineJobs(job.project_id, pipelineId);
@@ -117,7 +117,6 @@ export async function runE2eReport(job: Job, deps: BotDeps): Promise<string | un
     passedAfterRetry,
     botUsername: deps.botUsername,
     model,
-    configWarning: warning,
   });
   await upsertBotNote(gitlab, mr, deps.botUsername, MARKERS.e2e, body);
   markDone();
@@ -180,6 +179,7 @@ export async function runE2eRun(job: Job, deps: BotDeps): Promise<string | undef
   const mr = await gitlab.getMergeRequest(job.project_id, job.mr_iid);
   if (mr.state !== "opened") return `MR is ${mr.state}`;
   const { config: repo } = await repoConfigFor(deps, job.project_id, mr.target_branch);
+  if (!repo.e2e.enabled) return "e2e disabled in .gitlab-bot.yml";
   const who = requestedBy ? `@${requestedBy} ` : "";
   const reply = (text: string) => gitlab.createNote(mr.project_id, mr.iid, `${who}${text}`);
 

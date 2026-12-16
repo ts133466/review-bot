@@ -21,6 +21,10 @@ export function openDb(path: string): DB {
       project_id  INTEGER NOT NULL,
       mr_iid      INTEGER NOT NULL,
       head_sha    TEXT,
+      target_branch TEXT,
+      review_result TEXT,
+      review_requests INTEGER NOT NULL DEFAULT 0,
+      review_ms INTEGER NOT NULL DEFAULT 0,
       -- identical dedupe_key = same piece of work; a second enqueue is ignored
       dedupe_key  TEXT NOT NULL UNIQUE,
       payload     TEXT NOT NULL DEFAULT '{}',
@@ -33,12 +37,14 @@ export function openDb(path: string): DB {
       updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, run_after);
+    CREATE INDEX IF NOT EXISTS jobs_mr ON jobs(kind, project_id, mr_iid, head_sha);
 
     -- Inline comments already posted, so re-reviews don't repeat themselves.
     CREATE TABLE IF NOT EXISTS review_comments (
       project_id  INTEGER NOT NULL,
       mr_iid      INTEGER NOT NULL,
       fingerprint TEXT NOT NULL,
+      job_id      INTEGER,
       created_at  TEXT NOT NULL DEFAULT (datetime('now')),
       PRIMARY KEY (project_id, mr_iid, fingerprint)
     );
@@ -48,6 +54,7 @@ export function openDb(path: string): DB {
       project_id  INTEGER NOT NULL,
       mr_iid      INTEGER NOT NULL,
       head_sha    TEXT NOT NULL,
+      target_branch TEXT,
       PRIMARY KEY (project_id, mr_iid)
     );
     -- Pipelines already reported, per finish time (a retried job finishes the pipeline again).
@@ -114,5 +121,17 @@ export function openDb(path: string): DB {
       updated_after TEXT NOT NULL
     );
   `);
+  // Preserve queued work and existing discussion history on upgrades.
+  const migrations = {
+    jobs: { target_branch: "TEXT", review_result: "TEXT", review_requests: "INTEGER NOT NULL DEFAULT 0", review_ms: "INTEGER NOT NULL DEFAULT 0" },
+    poll_state: { target_branch: "TEXT" },
+    review_comments: { job_id: "INTEGER" },
+  };
+  for (const [table, changes] of Object.entries(migrations)) {
+    const columns = db.pragma(`table_info(${table})`) as { name: string }[];
+    for (const [column, type] of Object.entries(changes)) {
+      if (!columns.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  }
   return db;
 }

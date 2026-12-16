@@ -5,17 +5,18 @@
   "description": "Self-hosted bots for on-prem GitLab: AI merge request review (more bots to come).",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "dev": "node --env-file-if-exists=.env --import tsx --watch src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "node --test scripts/agents/*.check.mjs && vitest run"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
+    "@cursor/sdk": "1.6.0",
     "better-sqlite3": "^13.2.0",
     "fastify": "^5.12.9",
     "openai": "^7.74.0",
